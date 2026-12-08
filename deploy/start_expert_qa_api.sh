@@ -7,9 +7,16 @@ QA_DIR="$ROOT_DIR/services/expert_qa"
 export ATNP_QA_DATA_DIR="${ATNP_QA_DATA_DIR:-$QA_DIR/data}"
 export ATNP_KG_DB="${ATNP_KG_DB:-$ROOT_DIR/crawler/knowledge_base_full.duckdb}"
 export ATNP_PASSAGE_INDEX="${ATNP_PASSAGE_INDEX:-$ROOT_DIR/crawler/passages.sqlite}"
-export VLLM_BASE_URL="${VLLM_BASE_URL:-http://127.0.0.1:18000}"
-export VLLM_MODEL="${VLLM_MODEL:-qwen32b-atnp}"
-export ATNP_MODEL_BACKEND="${ATNP_MODEL_BACKEND:-vllm}"
+if [[ -n "${ATNP_LLM_BASE_URL:-}" ]]; then
+  MODEL_BACKEND_DEFAULT="openai_compatible"
+else
+  # Backwards-compatible local vLLM defaults. New provider-neutral settings
+  # take precedence in app.model_client whenever ATNP_LLM_* is configured.
+  export VLLM_BASE_URL="${VLLM_BASE_URL:-http://127.0.0.1:18000}"
+  export VLLM_MODEL="${VLLM_MODEL:-qwen32b-atnp}"
+  MODEL_BACKEND_DEFAULT="vllm"
+fi
+export ATNP_MODEL_BACKEND="${ATNP_MODEL_BACKEND:-$MODEL_BACKEND_DEFAULT}"
 export ATNP_QUEUE_MAX_RUNNING="${ATNP_QUEUE_MAX_RUNNING:-2}"
 export ATNP_QUEUE_MAX_WAITING="${ATNP_QUEUE_MAX_WAITING:-4}"
 export ATNP_QUEUE_WAIT_TIMEOUT="${ATNP_QUEUE_WAIT_TIMEOUT:-0}"
