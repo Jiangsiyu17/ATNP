@@ -81,6 +81,29 @@ def load_client(environment=None):
     performance.model_span = model_span
     request_queue = types.ModuleType("app.request_queue")
     request_queue.check_cancelled = Mock()
+    budget = types.ModuleType("app.budget")
+
+    class DisabledBudgetConfig:
+        enabled = False
+
+        @classmethod
+        def from_environment(cls):
+            return cls()
+
+    class DisabledBudgetManager:
+        def __init__(self, config):
+            raise AssertionError("disabled budget manager must not be created")
+
+    class BudgetError(Exception):
+        pass
+
+    class BudgetUnavailableError(BudgetError):
+        pass
+
+    budget.BudgetConfig = DisabledBudgetConfig
+    budget.BudgetError = BudgetError
+    budget.BudgetManager = DisabledBudgetManager
+    budget.BudgetUnavailableError = BudgetUnavailableError
     requests = types.ModuleType("requests")
     requests.Timeout = FakeTimeout
     requests.RequestException = FakeRequestException
@@ -91,10 +114,14 @@ def load_client(environment=None):
 
     previous_modules = {
         name: sys.modules.get(name)
-        for name in ("app", "app.performance", "app.request_queue", "requests")
+        for name in (
+            "app", "app.budget", "app.performance", "app.request_queue",
+            "requests",
+        )
     }
     sys.modules.update({
         "app": app_package,
+        "app.budget": budget,
         "app.performance": performance,
         "app.request_queue": request_queue,
         "requests": requests,

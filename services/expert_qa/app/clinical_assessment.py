@@ -8,6 +8,7 @@ import json
 import re
 import time
 
+from app.budget import BudgetError
 from app.compound_discovery import CONDITIONS, _matches, condition_terms
 from app.condition_resolver import resolve_condition
 from app.context_builder import retrieve_qa_candidates
@@ -123,6 +124,8 @@ def run_clinical_assessment(question, parsed, *, model=None, judge=None, event=N
                 raise ValueError('Unknown assessment evidence IDs')
             selected = [records[i] for i in dict.fromkeys(ids)][:3]
             status = 'completed'
+        except BudgetError:
+            raise
         except Exception:
             status = 'error'
     timings['verification_ms'] = round((time.monotonic()-before_judge)*1000)

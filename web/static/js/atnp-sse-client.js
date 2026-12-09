@@ -1,4 +1,15 @@
 window.atnpSseClient = (() => {
+  function requestError(status, payload, fallback) {
+    const nested = payload && typeof payload.detail === "object" ? payload.detail : payload;
+    const code = nested?.code || null;
+    const message = nested?.message || (typeof payload?.detail === "string" ? payload.detail : fallback);
+    const error = new Error(message);
+    error.status = status;
+    error.code = code;
+    error.retryable = nested?.retryable === true;
+    error.resetAt = nested?.reset_at || null;
+    return error;
+  }
   async function consume(response, onEvent) {
     if (!response.body) throw new Error("浏览器不支持读取流式响应。");
     const reader = response.body.getReader();
@@ -33,7 +44,7 @@ window.atnpSseClient = (() => {
         include_debug: false, max_tokens: 768
       })
     });
-    if (!response.ok) { let detail = ""; try { detail = (await response.json()).detail || ""; } catch (_) {} const e = new Error(detail || `请求失败（HTTP ${response.status}）`); e.status = response.status; throw e; }
+    if (!response.ok) { let payload = null; try { payload = await response.json(); } catch (_) {} throw requestError(response.status, payload, `Request failed (HTTP ${response.status}).`); }
     let result = null, streamError = null;
     await consume(response, (event, data) => {
       if (event === "meta") options.onMeta?.(data);
@@ -41,7 +52,7 @@ window.atnpSseClient = (() => {
       else if (event === "result") result = data;
       else if (event === "error") streamError = data;
     });
-    if (streamError) { const e = new Error(streamError.detail || "问答服务出错"); e.status = streamError.status_code; throw e; }
+    if (streamError) throw requestError(streamError.status_code, streamError, "The Expert Q&A service encountered an error.");
     if (!result) throw new Error("服务未返回回答。");
     return result;
   }

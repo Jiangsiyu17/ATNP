@@ -2,6 +2,7 @@ import json
 import re
 import hashlib
 from collections import Counter
+from app.budget import BudgetError
 from app.prompt_builder import INTENT_SECTION_LABELS
 
 from app.citation_validator import (
@@ -567,6 +568,8 @@ def validate_answer_claims(
                     "reason": reason
                 }
 
+        except BudgetError:
+            raise
         except Exception as exc:
             judge_error = f"{type(exc).__name__}: {exc}"
 

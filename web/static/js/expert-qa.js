@@ -13,6 +13,8 @@
   // This page is intentionally stateless: no question or answer is persisted
   // in localStorage, and a refresh starts a new one-shot conversation.
   const KEY = "atnp.database.expertQa.v1";
+  const DAILY_BUDGET_MESSAGE = "Today's Expert Q&A service quota has been reached. Please try again tomorrow.\n\nService quota resets daily at 00:00 (UTC+8).";
+  const SERVICE_UNAVAILABLE_MESSAGE = "The Expert Q&A service is temporarily unavailable. Please try again later.";
   let conversations = load(), active = null, controller = null, requestMeta = null, progressEvents = [], lastQuestion = "", answerText = "";
 
   function load() {
@@ -24,6 +26,7 @@
   function save() { /* intentionally disabled: this is a one-shot chat */ }
   function id() { return `conv_${Date.now()}_${Math.random().toString(16).slice(2)}`; }
   function esc(value) { const d = document.createElement("div"); d.textContent = value || ""; return d.innerHTML; }
+  function showErrorMessage(message) { els.errorText.replaceChildren(); String(message || SERVICE_UNAVAILABLE_MESSAGE).split("\n").forEach((line, index) => { if (index) els.errorText.append(document.createElement("br")); if (line) els.errorText.append(document.createTextNode(line)); }); }
   function renderHistory() {
     els.history.replaceChildren(); els.empty.hidden = conversations.length > 0;
     conversations.forEach((c) => { const b = document.createElement("button"); b.textContent = c.title; b.className = c.id === active ? "active" : ""; b.onclick = () => open(c.id); els.history.append(b); });
@@ -93,7 +96,7 @@
         onProgress: (progress) => { updateProgress(progress); }
       });
       showResult(question, result);
-    } catch (error) { if (error.name !== "AbortError") { els.progress.hidden = true; els.error.hidden = false; els.errorText.textContent = error.message || "问答服务暂时不可用。"; } }
+    } catch (error) { if (error.name !== "AbortError") { els.progress.hidden = true; els.error.hidden = false; els.answer.hidden = true; if (error.code === "daily_api_budget_exhausted") showErrorMessage(DAILY_BUDGET_MESSAGE); else if (error.code === "api_budget_service_unavailable" || error.code === "expert_qa_service_unavailable") showErrorMessage(SERVICE_UNAVAILABLE_MESSAGE); else showErrorMessage(error.message); } }
     finally { controller = null; requestMeta = null; els.send.disabled = false; }
   }
   async function loadModels() { try { const r = await fetch("/expert-qa/api/models"); const d = await r.json(); els.model.replaceChildren(...(d.items || []).map((m) => { const o = new Option(m.label || m.id, m.id); return o; })); els.model.disabled = false; els.modelNote.textContent = "回答由所选模型生成，并以 ATNP 文献证据为依据。"; } catch (_) { els.model.replaceChildren(new Option("使用默认模型", "")); } }

@@ -26,6 +26,8 @@ from pydantic import (
 )
 from starlette.concurrency import run_in_threadpool
 
+from app.budget import BudgetError
+from app.budget_errors import public_budget_error, public_budget_sse_error
 from app.kg_retriever import DB_PATH
 from app.model_client import (
     LLM_HEALTHCHECK_MODE,
@@ -302,6 +304,8 @@ def _build_qa_call(payload, progress_callback=None, model_name=None):
 
 
 def _stream_error(exc, request_id):
+    if isinstance(exc, BudgetError):
+        return public_budget_sse_error(exc, request_id)
     if isinstance(exc, requests.Timeout):
         status_code = 504
         detail = "The configured model API timed out while generating a response."
@@ -600,6 +604,9 @@ async def chat(payload: ChatRequest, request: Request = None):
         raise HTTPException(exc.status_code, exc.detail) from exc
     except RequestCancelled as exc:
         raise HTTPException(499, '本次任务已取消。') from exc
+    except BudgetError as exc:
+        status_code, detail = public_budget_error(exc)
+        raise HTTPException(status_code=status_code, detail=detail) from exc
     except requests.Timeout as exc:
         raise HTTPException(
             504,
@@ -638,6 +645,10 @@ async def chat_stream(payload: ChatRequest):
     job = _admit(payload, request_id, conversation_id)
     try:
         model_name = await run_in_threadpool(partial(_resolve_requested_model, payload.model))
+    except BudgetError as exc:
+        REQUEST_QUEUE.cancel(job)
+        status_code, detail = public_budget_error(exc)
+        raise HTTPException(status_code=status_code, detail=detail) from exc
     except requests.RequestException as exc:
         REQUEST_QUEUE.cancel(job)
         raise HTTPException(
@@ -686,6 +697,8 @@ async def chat_stream(payload: ChatRequest):
                         yield _sse_event('error', {'request_id': request_id, 'status_code': 499, 'detail': '本次任务已取消。'})
                     except AdmissionError as exc:
                         yield _sse_event('error', {'request_id': request_id, 'status_code': exc.status_code, 'detail': exc.detail})
+                    except BudgetError as exc:
+                        yield _sse_event('error', _stream_error(exc, request_id))
                     except Exception as exc:
                         LOGGER.exception('Streaming chat failed for %s', request_id)
                         yield _sse_event('error', _stream_error(exc, request_id))

@@ -16,6 +16,12 @@ from urllib.parse import urlparse
 
 import requests
 
+from app.budget import (
+    BudgetConfig,
+    BudgetError,
+    BudgetManager,
+    BudgetUnavailableError,
+)
 from app.performance import model_span
 from app.request_queue import check_cancelled
 
@@ -131,6 +137,9 @@ VLLM_API_KEY = LLM_API_KEY
 VLLM_MODEL = LLM_MODEL
 
 _model_slots = threading.BoundedSemaphore(LLM_MAX_CONCURRENCY)
+_budget_manager_lock = threading.Lock()
+_budget_manager = None
+_budget_manager_initialized = False
 _last_response_metadata = ContextVar(
     "atnp_last_model_response_metadata", default=None
 )
@@ -138,6 +147,100 @@ _last_response_metadata = ContextVar(
 
 class ModelResponseError(RuntimeError):
     """The provider returned a response that is not OpenAI-compatible."""
+
+
+def _get_budget_manager():
+    """Return the process-local handle to the shared SQLite budget ledger.
+
+    The ledger itself is shared across every worker process through SQLite.
+    Initialization is lazy so a disabled budget preserves the previous model
+    client behaviour and does not require timezone data or create a database.
+    """
+    global _budget_manager, _budget_manager_initialized
+    if _budget_manager_initialized:
+        return _budget_manager
+    with _budget_manager_lock:
+        if not _budget_manager_initialized:
+            try:
+                config = BudgetConfig.from_environment()
+                _budget_manager = (
+                    BudgetManager(config) if config.enabled else None
+                )
+            except BudgetError:
+                raise
+            except Exception as exc:
+                raise BudgetUnavailableError(
+                    "API budget ledger initialization failed"
+                ) from exc
+            _budget_manager_initialized = True
+    return _budget_manager
+
+
+def _finalize_budget(manager, reservation, usage, outcome):
+    if manager is None or reservation is None:
+        return None
+    try:
+        return manager.settle(
+            reservation.reservation_id,
+            usage,
+            outcome=outcome,
+        )
+    except BudgetError:
+        raise
+    except Exception as exc:
+        raise BudgetUnavailableError(
+            "API budget ledger settlement failed"
+        ) from exc
+
+
+def _reserve_budget(manager, *, model, prompt, max_output_tokens):
+    if manager is None:
+        return None
+    try:
+        return manager.reserve_for_call(
+            model=model,
+            prompt=prompt,
+            max_output_tokens=max_output_tokens,
+        )
+    except BudgetError:
+        raise
+    except Exception as exc:
+        raise BudgetUnavailableError(
+            "API budget ledger reservation failed"
+        ) from exc
+
+
+def _release_budget(manager, reservation, outcome):
+    if manager is None or reservation is None:
+        return None
+    try:
+        return manager.release(
+            reservation.reservation_id,
+            outcome=outcome,
+        )
+    except BudgetError:
+        raise
+    except Exception as exc:
+        raise BudgetUnavailableError(
+            "API budget ledger release failed"
+        ) from exc
+
+
+def _usage_outcome(usage):
+    if not isinstance(usage, dict) or not usage:
+        return "usage_missing"
+    input_tokens = usage.get("prompt_tokens", usage.get("input_tokens"))
+    output_tokens = usage.get(
+        "completion_tokens", usage.get("output_tokens")
+    )
+    if (
+        type(input_tokens) is int
+        and input_tokens >= 0
+        and type(output_tokens) is int
+        and output_tokens >= 0
+    ):
+        return "success"
+    return "usage_incomplete"
 
 
 def _endpoint(path):
@@ -232,6 +335,11 @@ def call_llm(
             "Timed out waiting for an available model request slot"
         )
 
+    manager = None
+    reservation = None
+    request_invoked = False
+    budget_finalized = False
+    usage = None
     try:
         check_cancelled()
         payload = {
@@ -240,6 +348,17 @@ def call_llm(
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
+        manager = _get_budget_manager()
+        reservation = _reserve_budget(
+            manager,
+            model=model_name,
+            prompt=prompt,
+            max_output_tokens=max_tokens,
+        )
+
+        # A cancellation observed here is known to precede the HTTP call, so
+        # the reservation can safely be released by the exception handler.
+        check_cancelled()
         with model_span(
             model=model_name,
             max_output_tokens=max_tokens,
@@ -253,11 +372,15 @@ def call_llm(
             provider_request_id=None,
         ) as metrics:
             # One request only: no urllib/requests retry adapter is installed.
+            # Redirects are disabled because replaying a POST could create a
+            # second billable completion at the provider.
+            request_invoked = True
             response = requests.post(
                 _endpoint(LLM_CHAT_PATH),
                 headers=_headers(),
                 json=payload,
                 timeout=request_timeout,
+                allow_redirects=False,
             )
             check_cancelled()
 
@@ -265,6 +388,10 @@ def call_llm(
             metrics["http_status"] = (
                 http_status if type(http_status) is int else None
             )
+            if type(http_status) is int and 300 <= http_status < 400:
+                raise ModelResponseError(
+                    "Model provider redirects are disabled for billable requests"
+                )
             response.raise_for_status()
 
             try:
@@ -285,6 +412,18 @@ def call_llm(
                 metrics[key] = (
                     value if type(value) is int and value >= 0 else None
                 )
+
+            # Settle before interpreting assistant content. If the provider
+            # returns valid usage alongside malformed choices, the known
+            # token cost is still recorded. Missing/incomplete usage causes
+            # BudgetManager to charge the full conservative reservation.
+            budget_finalized = True
+            _finalize_budget(
+                manager,
+                reservation,
+                usage,
+                _usage_outcome(usage),
+            )
 
             try:
                 choice = data["choices"][0]
@@ -319,6 +458,25 @@ def call_llm(
             metrics["finish_reason"] = reason
             metrics["provider_request_id"] = request_id
             return answer
+    except BaseException as exc:
+        if manager is not None and reservation is not None and not budget_finalized:
+            if request_invoked:
+                # Once requests.post has been invoked, a timeout, disconnect,
+                # cancellation, HTTP error, or malformed response may already
+                # have incurred provider cost. Never release in that state.
+                _finalize_budget(
+                    manager,
+                    reservation,
+                    usage,
+                    f"{type(exc).__name__}_after_send",
+                )
+            else:
+                _release_budget(
+                    manager,
+                    reservation,
+                    f"{type(exc).__name__}_before_send",
+                )
+        raise
     finally:
         _model_slots.release()
 
