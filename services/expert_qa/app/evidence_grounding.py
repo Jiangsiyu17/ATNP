@@ -23,6 +23,10 @@ DERIVATIVE_BEFORE_PATTERN = re.compile(
     r"\s+of\s*$",
     re.IGNORECASE
 )
+COMBINATION_THERAPY_AFTER_PATTERN = re.compile(
+    r"^\s*[- ]?based\s+combination\s+(?:therapy|treatment)\b",
+    re.IGNORECASE
+)
 CHEMICAL_LOCANT_BEFORE_PATTERN = re.compile(
     r"(?:\b\d+(?:,\d+)*(?:['′\"]*)-(?:o|n|s|c)-|"
     r"\b(?:di|tri|tetra)methyl-)\s*$",
@@ -86,6 +90,14 @@ STUDY_DESIGN_PATTERN = re.compile(
     r"|\b(?:we\s+)?(?:tested|evaluated|assessed|investigated)\b",
     re.IGNORECASE
 )
+RESISTANCE_ROLE_AFTER_PATTERN = re.compile(
+    r"^\s*(?:[- ]?resistant\b|resistance\b)",
+    re.IGNORECASE
+)
+RESISTANCE_ROLE_BEFORE_PATTERN = re.compile(
+    r"\b(?:resistant\s+to|resistance\s+to)\s*$",
+    re.IGNORECASE
+)
 OBSERVED_RESULT_PATTERN = re.compile(
     r"\b(?:showed|demonstrated|exhibited|resulted|caused|induced|"
     r"promoted|modulated|regulated|activated|suppressed|inhibited|"
@@ -128,6 +140,8 @@ def _term_matches(text, term):
 def _derivative_only_mention(text, match):
     before = text[max(0, match.start() - 45):match.start()]
     after = text[match.end():match.end() + 45]
+    if COMBINATION_THERAPY_AFTER_PATTERN.search(after):
+        return False
     return bool(
         DERIVATIVE_AFTER_PATTERN.search(after)
         or DERIVATIVE_BEFORE_PATTERN.search(before)
@@ -153,6 +167,16 @@ def _non_agent_role(text, match, intent):
 
     if intent not in BIOLOGICAL_EFFECT_INTENTS:
         return None
+
+    # A query compound used only as a resistance descriptor is not the active
+    # intervention, e.g. other drugs tested against artemisinin-resistant
+    # parasites. A separate direct mention elsewhere in the sentence remains
+    # eligible because _field_attribution evaluates every occurrence.
+    if (
+        RESISTANCE_ROLE_AFTER_PATTERN.search(after)
+        or RESISTANCE_ROLE_BEFORE_PATTERN.search(before)
+    ):
+        return "resistance_context_only"
 
     # Activity of an olivetol-rich extract is activity of a mixture, not of
     # isolated/free olivetol.

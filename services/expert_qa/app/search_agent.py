@@ -14,7 +14,7 @@ from app.provider_errors import NonRetryableModelError
 from app.entity_resolver import DB_PATH, get_unambiguous_compound_terms
 from app.evidence_grounding import filter_evidence_by_compound_attribution
 from app.literature_tools import search_passages, read_passages, INDEX_PATH
-from app.request_queue import check_cancelled
+from app.request_queue import RequestCancelled, check_cancelled
 
 TOOLS = {
     'search_kg': 'Search configured graph relations for the confirmed compound.',
@@ -244,7 +244,7 @@ def run_search_agent(*, question, compound, intent, judge, kg_search,
         decision_count += 1
         try:
             raw = judge(prompt)
-        except (BudgetError, NonRetryableModelError):
+        except (BudgetError, NonRetryableModelError, RequestCancelled):
             raise
         except Exception as exc:
             if reject_and_recover('controller_error', 'Decision service failed. Return a valid local tool action.',
@@ -330,14 +330,24 @@ def run_search_agent(*, question, compound, intent, judge, kg_search,
                     evidence.pop(next(iter(evidence)))
             for edge in result['edges']:
                 edges[edge['edge_id']] = edge
+            coverage_assessment = None
             if evaluator:
                 eligible_ids = set()
                 feedback = {'selected_count': 0, 'eligible_evidence_ids': [], 'status': 'pending_evaluation'}
                 selected, stats = evaluator(list(evidence.values()), list(edges.values()))
-                eligible_ids = {row['evidence_id'] for row in selected}
+                compaction = stats.get('evidence_compaction') or {}
+                eligible_ids = set(
+                    compaction.get('eligible_evidence_ids')
+                    or [row['evidence_id'] for row in selected]
+                )
+                coverage_assessment = stats.get('coverage_assessment') or {}
                 feedback = {key: stats.get(key) for key in (
                     'selected_count', 'intent_filtered_count', 'compound_attribution_rejection_reasons', 'cutoff_reason')}
                 feedback['eligible_evidence_ids'] = sorted(eligible_ids)
+                feedback['strong_evidence_ids'] = sorted(
+                    coverage_assessment.get('strong_evidence_ids') or []
+                )
+                feedback['coverage_assessment'] = coverage_assessment
                 feedback['latest_attribution_rejections'] = reasons
             else:
                 eligible_ids = set(evidence)
@@ -355,6 +365,20 @@ def run_search_agent(*, question, compound, intent, judge, kg_search,
                           'returned_paper_count': len({str(r.get('doi') or r.get('pmid') or r.get('paper_id') or r.get('title')) for r in result['evidence']}),
                           'attribution_accepted_count': len(accepted),
                           'eligible_returned_count': len({r['evidence_id'] for r in result['evidence']} & eligible_ids)})
+            if coverage_assessment and coverage_assessment.get('sufficient'):
+                stop_reason = 'sufficient'
+                trace.append({
+                    'step': step + 1,
+                    'event': 'deterministic_coverage_sufficient',
+                    'tool_executed': False,
+                    'eligible_evidence_ids': sorted(eligible_ids),
+                    'strong_evidence_ids': sorted(
+                        coverage_assessment.get('strong_evidence_ids') or []
+                    ),
+                })
+                break
+        except (BudgetError, NonRetryableModelError, RequestCancelled):
+            raise
         except Exception as exc:
             action_feedback = {'code': 'tool_error',
                                'message': 'The last tool or its evidence filtering failed. Try another local tool or query; '
@@ -374,6 +398,8 @@ def run_search_agent(*, question, compound, intent, judge, kg_search,
             edges.update({r['edge_id']: r for r in result['edges']})
             trace.append({'event': 'baseline_fallback', 'tool': 'search_kg', 'tool_executed': True,
                           'evidence_count': len(accepted)})
+        except (BudgetError, NonRetryableModelError, RequestCancelled):
+            raise
         except Exception as exc:
             trace.append({'event': 'fallback_error', 'tool': 'search_kg', 'tool_executed': True,
                           'error_type': type(exc).__name__})

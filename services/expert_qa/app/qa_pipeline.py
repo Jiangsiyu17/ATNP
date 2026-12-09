@@ -172,7 +172,7 @@ def _intent_retrieval_question(question, intent, requested_intents):
     return cleaned or question
 
 
-def _assess_agent_need(intent, selected, stats, edges=None):
+def _assess_agent_need(intent, selected, stats, edges=None, question=None):
     """Decide whether deterministic retrieval needs adaptive supplementation.
 
     Reranking deliberately fills a minimum context even when rows fall below
@@ -201,19 +201,79 @@ def _assess_agent_need(intent, selected, stats, edges=None):
             edge_by_id.get(row.get("edge_id"), {})
         )
     ]
-    sufficient = len(strong) >= required
+    eligible = [
+        row for row in (selected or [])
+        if (
+            intent != "pharmacological_effect"
+            or row.get("evidence_assessment", {}).get("eligible")
+        )
+    ]
+    compaction = stats.get("evidence_compaction") or {}
+    question_mode = compaction.get("question_mode")
+    target_keys = set(compaction.get("target_effect_keys") or [])
+
+    if intent == "pharmacological_effect":
+        eligible_effects = {
+            key
+            for row in eligible
+            for key in row.get("evidence_assessment", {}).get("effect_keys", [])
+        }
+        strong_effects = {
+            key
+            for row in strong
+            for key in row.get("evidence_assessment", {}).get("effect_keys", [])
+        }
+        if question_mode == "targeted" and target_keys:
+            target_eligible = [
+                row for row in eligible
+                if target_keys.intersection(
+                    row.get("evidence_assessment", {}).get("effect_keys", [])
+                )
+            ]
+            target_strong = [
+                row for row in strong
+                if target_keys.intersection(
+                    row.get("evidence_assessment", {}).get("effect_keys", [])
+                )
+            ]
+            target_reliable = [
+                row for row in target_eligible
+                if row.get("evidence_assessment", {}).get("strength")
+                in {"strong", "moderate"}
+            ]
+            sufficient = bool(target_strong) or bool(target_reliable)
+        else:
+            sufficient = (
+                len(strong_effects) >= 2
+                or (bool(strong) and len(eligible_effects) >= 2)
+            )
+        reason = (
+            "final_pharmacological_coverage_sufficient"
+            if sufficient else
+            "final_pharmacological_coverage_gap"
+        )
+    else:
+        eligible_effects = set()
+        strong_effects = set()
+        sufficient = len(strong) >= required
+        reason = (
+            "baseline_strong_evidence_sufficient"
+            if sufficient else
+            "baseline_strong_evidence_below_requirement"
+        )
     return {
         "sufficient": sufficient,
         "required_strong_evidence": required,
         "strong_evidence_count": len(strong),
         "selected_evidence_count": len(selected or []),
         "score_threshold": threshold,
+        "question_mode": question_mode,
+        "target_effect_keys": sorted(target_keys),
+        "eligible_effect_keys": sorted(eligible_effects),
+        "strong_effect_keys": sorted(strong_effects),
+        "eligible_evidence_ids": [row.get("evidence_id") for row in eligible],
         "strong_evidence_ids": [row.get("evidence_id") for row in strong],
-        "reason": (
-            "baseline_strong_evidence_sufficient"
-            if sufficient else
-            "baseline_strong_evidence_below_requirement"
-        )
+        "reason": reason,
     }
 
 
@@ -777,12 +837,34 @@ def run_qa(
         group_max = allocate(total_rerank_max, index)
         group_min = min(int(rerank_min_evidence), group_max)
         def evaluate_candidates(evidence, edges):
-            return rerank_evidence(
+            reranked, stats = rerank_evidence(
                 question=group["retrieval_question"], evidence=evidence, edges=edges,
                 compound=compound, intent=group['intent'], keywords=group['keywords'],
                 relations=group['relations'], min_evidence=max(1,group_min),
                 max_evidence=max(1,group_max), token_budget=allocate(rerank_token_budget,index),
                 score_threshold=rerank_score_threshold, rerank_backend=rerank_backend)
+            selected, compaction_stats = compact_intent_evidence(
+                intent=group["intent"],
+                evidence=reranked,
+                edges=edges,
+                question=group["retrieval_question"],
+                max_evidence=max(1, group_max),
+                token_budget=allocate(rerank_token_budget, index),
+            )
+            stats = {
+                **stats,
+                "selected_count": len(selected),
+                "estimated_tokens": compaction_stats["after_estimated_tokens"],
+                "evidence_compaction": compaction_stats,
+            }
+            stats["coverage_assessment"] = _assess_agent_need(
+                group["intent"],
+                selected,
+                stats,
+                edges,
+                question=group["retrieval_question"],
+            )
+            return selected, stats
 
         # Always perform the cheap, deterministic baseline first.  Search
         # Agent is a recovery controller for evidence gaps, not the default
@@ -803,12 +885,7 @@ def run_qa(
             baseline_evidence,
             baseline_edges
         )
-        baseline_assessment = _assess_agent_need(
-            group["intent"],
-            baseline_selected,
-            baseline_stats,
-            baseline_edges
-        )
+        baseline_assessment = baseline_stats["coverage_assessment"]
 
         agent_metadata = None
         if search_agent and call_model and not baseline_assessment["sufficient"]:
@@ -846,13 +923,13 @@ def run_qa(
                 initial_evidence=baseline_selected,
                 initial_edges=baseline_edges,
                 initial_eligible_ids=baseline_assessment[
-                    "strong_evidence_ids"
+                    "eligible_evidence_ids"
                 ],
                 initial_feedback={
                     "status": "baseline_coverage_insufficient",
                     "selected_count": len(baseline_selected),
                     "eligible_evidence_ids": baseline_assessment[
-                        "strong_evidence_ids"
+                        "eligible_evidence_ids"
                     ],
                     **baseline_assessment
                 },
@@ -901,19 +978,6 @@ def run_qa(
                     **baseline_assessment
                 )
 
-        selected, compaction_stats = compact_intent_evidence(
-            intent=group["intent"],
-            evidence=selected,
-            edges=group_edges
-        )
-        group_stats = {
-            **group_stats,
-            "selected_count": len(selected),
-            "estimated_tokens": compaction_stats[
-                "after_estimated_tokens"
-            ],
-            "evidence_compaction": compaction_stats
-        }
         group_stats["fulltext_retrieval"] = {
             "status": fulltext["tool_status"], "passage_count": fulltext.get("passage_count", 0),
             "returned_count": len(fulltext["evidence"]), "error_type": fulltext.get("error_type"),
