@@ -88,7 +88,7 @@
     // A request id is still sent to the backend so cancellation and tracing
     // work, but it is not used to restore a client-side conversation.
     active = id();
-    els.welcome.hidden = true; els.conversation.hidden = false; els.question.textContent = question; els.answer.hidden = true; els.error.hidden = true; els.progress.hidden = false; els.progress.classList.remove("completed"); progressEvents = []; renderProgress(); els.progressText.textContent = "正在连接问答服务…"; els.input.value = ""; els.input.style.height = "auto"; els.send.disabled = true; controller = new AbortController();
+    els.welcome.hidden = true; els.conversation.hidden = false; els.question.textContent = question; els.answer.hidden = true; els.error.hidden = true; els.retry.hidden = false; els.progress.hidden = false; els.progress.classList.remove("completed"); progressEvents = []; renderProgress(); els.progressText.textContent = "正在连接问答服务…"; els.input.value = ""; els.input.style.height = "auto"; els.send.disabled = true; controller = new AbortController();
     try {
       const result = await window.atnpSseClient.ask({
         question, conversationId: active, model: els.model.value || null, signal: controller.signal,
@@ -96,7 +96,7 @@
         onProgress: (progress) => { updateProgress(progress); }
       });
       showResult(question, result);
-    } catch (error) { if (error.name !== "AbortError") { els.progress.hidden = true; els.error.hidden = false; els.answer.hidden = true; if (error.code === "daily_api_budget_exhausted") showErrorMessage(DAILY_BUDGET_MESSAGE); else if (error.code === "api_budget_service_unavailable" || error.code === "expert_qa_service_unavailable") showErrorMessage(SERVICE_UNAVAILABLE_MESSAGE); else showErrorMessage(error.message); } }
+    } catch (error) { if (error.name !== "AbortError") { const dailyBudgetExhausted = error.code === "daily_api_budget_exhausted"; els.progress.hidden = true; els.error.hidden = false; els.answer.hidden = true; els.retry.hidden = dailyBudgetExhausted; if (dailyBudgetExhausted) showErrorMessage(DAILY_BUDGET_MESSAGE); else if (error.code === "api_budget_service_unavailable" || error.code === "expert_qa_service_unavailable") showErrorMessage(SERVICE_UNAVAILABLE_MESSAGE); else showErrorMessage(error.message); } }
     finally { controller = null; requestMeta = null; els.send.disabled = false; }
   }
   async function loadModels() { try { const r = await fetch("/expert-qa/api/models"); const d = await r.json(); els.model.replaceChildren(...(d.items || []).map((m) => { const o = new Option(m.label || m.id, m.id); return o; })); els.model.disabled = false; els.modelNote.textContent = "回答由所选模型生成，并以 ATNP 文献证据为依据。"; } catch (_) { els.model.replaceChildren(new Option("使用默认模型", "")); } }

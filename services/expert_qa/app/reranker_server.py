@@ -9,25 +9,33 @@ import time
 from flask import Flask, jsonify, request
 import torch
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
+from app.reranker_config import RerankerServerConfig
 
 MODEL_ID = 'BAAI/bge-reranker-v2-m3'
 REVISION = '953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e'
-MODEL_PATH = os.getenv('ATNP_RERANK_MODEL_PATH', '/tmp/atnp-reranker-models/bge-reranker-v2-m3')
-DEVICE = os.getenv('ATNP_RERANK_DEVICE', 'cuda:0')
-BATCH_SIZE = 8
-MAX_LENGTH = 512
-MAX_DOCUMENTS = 80
+CONFIG = RerankerServerConfig.from_environment()
+MODEL_PATH = CONFIG.model_path
+DEVICE = CONFIG.device
+BATCH_SIZE = CONFIG.batch_size
+MAX_LENGTH = CONFIG.max_length
+MAX_DOCUMENTS = CONFIG.max_documents
 app = Flask(__name__)
 app.config['MAX_CONTENT_LENGTH'] = 3_000_000
-_lock = threading.Lock()
+_slots = threading.BoundedSemaphore(CONFIG.concurrency)
+_load_lock = threading.Lock()
 _model = None
 _tokenizer = None
+
+if DEVICE == 'cpu':
+    torch.set_num_threads(CONFIG.cpu_threads)
 
 
 def load_model():
     global _model, _tokenizer
     if _model is not None:
         return
+    if MODEL_PATH is None:
+        raise RuntimeError('Reranker model path is not configured')
     if not Path(MODEL_PATH, 'model.safetensors').is_file():
         raise RuntimeError('Reranker weights are not installed')
     manifest = json.loads(Path(MODEL_PATH, 'atnp_model_manifest.json').read_text())
@@ -47,7 +55,9 @@ def load_model():
 def health():
     return jsonify(status='ok' if _model is not None else 'not_loaded',
                    model=MODEL_ID, revision=REVISION, device=DEVICE,
-                   max_documents=MAX_DOCUMENTS, max_length=MAX_LENGTH)
+                   max_documents=MAX_DOCUMENTS, max_length=MAX_LENGTH,
+                   batch_size=BATCH_SIZE, concurrency=CONFIG.concurrency,
+                   cpu_threads=CONFIG.cpu_threads if DEVICE == 'cpu' else None)
 
 
 @app.post('/v1/rerank')
@@ -60,9 +70,10 @@ def rerank():
         return jsonify(error='query must contain 1..2000 characters'), 400
     if (not isinstance(documents, list) or not 1 <= len(documents) <= MAX_DOCUMENTS
             or any(not isinstance(d, str) or not d.strip() or len(d) > 5000 for d in documents)):
-        return jsonify(error='documents must contain 1..80 nonempty texts, at most 5000 characters each'), 400
-    # No unbounded queue of GPU requests. The client can fall back to rules.
-    if not _lock.acquire(timeout=1):
+        return jsonify(error='invalid_documents'), 400
+    # Bound CPU/GPU inference. The client safely falls back to rules when all
+    # configured slots are busy.
+    if not _slots.acquire(timeout=CONFIG.queue_wait_seconds):
         return jsonify(error='reranker_busy'), 503
     started = time.monotonic()
     try:
@@ -90,11 +101,10 @@ def rerank():
             torch.cuda.empty_cache()
         return jsonify(error='reranker_inference_failed'), 503
     finally:
-        _lock.release()
+        _slots.release()
 
 
 if __name__ == '__main__':
-    torch.set_num_threads(4)
-    with _lock:
+    with _load_lock:
         load_model()
-    app.run(host='127.0.0.1', port=int(os.getenv('ATNP_RERANK_PORT', '18081')), threaded=True, use_reloader=False)
+    app.run(host=CONFIG.host, port=CONFIG.port, threaded=True, use_reloader=False)

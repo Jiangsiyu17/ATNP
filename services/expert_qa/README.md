@@ -54,5 +54,47 @@ disabled for the retained local-vLLM mode. An explicit environment value
 always takes precedence. Missing prices therefore fail closed in the external
 provider deployment path.
 
+## Evidence reranking modes
+
+`ATNP_RERANK_BACKEND=rules` is the deployment default. It keeps the existing
+deterministic scoring, dynamic thresholds, score-gap cutoff, evidence
+diversity, and token budget without importing PyTorch or Transformers and
+without requiring model weights.
+
+`neural` and `hybrid` use an optional HTTP cross-encoder service. Any service
+connection error, timeout, invalid response, score-count mismatch, non-finite
+score, or inference failure returns the unchanged rule-ranked candidates. The
+debug statistics distinguish `requested_backend`, `effective_backend`, and a
+sanitised `fallback_reason`.
+
+Create a separate environment for the optional CPU service. Do not install
+these packages in the Expert Q&A API environment:
+
+```bash
+python -m venv /srv/atnp/venvs/atnp-reranker-cpu
+source /srv/atnp/venvs/atnp-reranker-cpu/bin/activate
+python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.4.1
+python -m pip install -r services/expert_qa/requirements-reranker.txt
+```
+
+The model must already exist locally with its pinned manifest; startup never
+downloads it. A conservative CPU starting configuration is:
+
+```bash
+export ATNP_RERANK_MODEL_PATH=/srv/atnp/models/bge-reranker-v2-m3
+export ATNP_RERANK_DEVICE=cpu
+export ATNP_RERANK_BATCH_SIZE=2
+export ATNP_RERANK_MAX_LENGTH=384
+export ATNP_RERANK_MAX_CANDIDATES=40
+export ATNP_RERANK_CPU_THREADS=2
+export ATNP_RERANK_CONCURRENCY=1
+bash deploy/start_expert_qa_reranker.sh
+```
+
+These values are resource-conservative initial settings, not claimed optimal.
+Run only one reranker server process so model weights are loaded once. GPU
+deployments remain available by using an appropriate CUDA PyTorch environment
+and explicitly setting `ATNP_RERANK_DEVICE=cuda:0`.
+
 Large databases, model weights, logs, evaluation runs and development reports
 must remain outside Git. See `deploy/EXPERT_QA_DEPLOY_ZH.md` for deployment.

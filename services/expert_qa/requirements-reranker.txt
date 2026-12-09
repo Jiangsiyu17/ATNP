@@ -1,4 +1,5 @@
 flask>=3,<4
-torch==2.4.1
 transformers==5.4.0
 safetensors>=0.4
+# Install torch==2.4.1 separately in this isolated environment, selecting the
+# official CPU-only or matching CUDA wheel as documented in README.md.
