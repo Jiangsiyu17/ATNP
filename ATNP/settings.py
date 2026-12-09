@@ -129,6 +129,8 @@ USE_TZ = True
 # https://docs.djangoproject.com/en/5.2/howto/static-files/
 
 # Static assets must remain absolute on nested routes such as /expert-qa/.
+# Use an absolute URL so static assets resolve correctly on nested routes
+# such as /expert-qa/ (a relative "static/" would become /expert-qa/static/).
 STATIC_URL = '/static/'
 
 STATICFILES_DIRS = [
