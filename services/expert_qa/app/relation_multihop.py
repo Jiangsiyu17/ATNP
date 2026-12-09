@@ -10,6 +10,7 @@ import time
 from collections import defaultdict
 
 from app.budget import BudgetError
+from app.provider_errors import NonRetryableModelError
 from app.citation_validator import validate_citations
 from app.compound_discovery import run_discovery
 from app.context_builder import retrieve_qa_candidates
@@ -144,7 +145,7 @@ def _verify_compound_relation_batch(rows, judge, *, condition=None):
                     for key in dict.fromkeys(identifiers)]
         return accepted, {"status": "completed", "reviewed_count": len(rows),
                           "supported_count": len(accepted)}
-    except BudgetError:
+    except (BudgetError, NonRetryableModelError):
         raise
     except Exception as exc:
         return [], {"status": "error", "reviewed_count": len(rows),
@@ -221,7 +222,7 @@ def verify_target_pathway_pairs(target_rows, pathway_rows, judge):
                 raise ValueError("Invalid target-pathway pair IDs")
             accepted.extend({"target": records[key][0], "pathway": records[key][1]}
                             for key in dict.fromkeys(identifiers))
-        except BudgetError:
+        except (BudgetError, NonRetryableModelError):
             raise
         except Exception as exc:
             errors.append(type(exc).__name__)

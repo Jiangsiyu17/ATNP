@@ -7,6 +7,7 @@ from functools import lru_cache
 import duckdb
 
 from app.budget import BudgetError
+from app.provider_errors import NonRetryableModelError
 from app.entity_resolver import normalize_entity_term
 from app.kg_retriever import DB_PATH
 from app.runtime_paths import DATA_DIR
@@ -67,7 +68,7 @@ def extract_condition(question, judge):
             raise ValueError('Invalid condition extraction')
         return {**data, 'mention': mention.strip(), 'english_terms': [t.strip() for t in terms],
                 'extraction_status': 'model'}
-    except BudgetError:
+    except (BudgetError, NonRetryableModelError):
         raise
     except Exception as exc:
         return {'extraction_status': 'error', 'error_type': type(exc).__name__}

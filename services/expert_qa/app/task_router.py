@@ -3,6 +3,7 @@ import json
 import re
 
 from app.budget import BudgetError
+from app.provider_errors import NonRetryableModelError
 from app.question_parser import INTENT_CONFIG
 
 
@@ -51,7 +52,7 @@ def route_question(question, context_compound, judge):
         result['reason'] = str(result.get('reason', ''))[:400]
         result['status'] = 'ok'
         return result
-    except BudgetError:
+    except (BudgetError, NonRetryableModelError):
         raise
     except Exception as exc:
         return {'status': 'fallback', 'domain': 'uncertain', 'task': 'scientific',

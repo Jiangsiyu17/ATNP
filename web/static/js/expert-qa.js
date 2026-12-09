@@ -15,6 +15,8 @@
   const KEY = "atnp.database.expertQa.v1";
   const DAILY_BUDGET_MESSAGE = "Today's Expert Q&A service quota has been reached. Please try again tomorrow.\n\nService quota resets daily at 00:00 (UTC+8).";
   const SERVICE_UNAVAILABLE_MESSAGE = "The Expert Q&A service is temporarily unavailable. Please try again later.";
+  const CONTENT_REJECTED_MESSAGE = "The model service could not process this request because of its content policy. Please revise the question and try again.";
+  const INPUT_TOO_LARGE_MESSAGE = "The Expert Q&A request is too large for the configured model pricing tier. Please shorten the question and try again.";
   let conversations = load(), active = null, controller = null, requestMeta = null, progressEvents = [], lastQuestion = "", answerText = "";
 
   function load() {
@@ -96,7 +98,7 @@
         onProgress: (progress) => { updateProgress(progress); }
       });
       showResult(question, result);
-    } catch (error) { if (error.name !== "AbortError") { const dailyBudgetExhausted = error.code === "daily_api_budget_exhausted"; els.progress.hidden = true; els.error.hidden = false; els.answer.hidden = true; els.retry.hidden = dailyBudgetExhausted; if (dailyBudgetExhausted) showErrorMessage(DAILY_BUDGET_MESSAGE); else if (error.code === "api_budget_service_unavailable" || error.code === "expert_qa_service_unavailable") showErrorMessage(SERVICE_UNAVAILABLE_MESSAGE); else showErrorMessage(error.message); } }
+    } catch (error) { if (error.name !== "AbortError") { const dailyBudgetExhausted = error.code === "daily_api_budget_exhausted"; const contentRejected = error.code === "model_content_rejected"; const inputTooLarge = error.code === "model_input_too_large"; els.progress.hidden = true; els.error.hidden = false; els.answer.hidden = true; els.retry.hidden = dailyBudgetExhausted || contentRejected || inputTooLarge; if (dailyBudgetExhausted) showErrorMessage(DAILY_BUDGET_MESSAGE); else if (contentRejected) showErrorMessage(CONTENT_REJECTED_MESSAGE); else if (inputTooLarge) showErrorMessage(INPUT_TOO_LARGE_MESSAGE); else if (error.code === "api_budget_service_unavailable" || error.code === "expert_qa_service_unavailable") showErrorMessage(SERVICE_UNAVAILABLE_MESSAGE); else showErrorMessage(error.message); } }
     finally { controller = null; requestMeta = null; els.send.disabled = false; }
   }
   async function loadModels() { try { const r = await fetch("/expert-qa/api/models"); const d = await r.json(); els.model.replaceChildren(...(d.items || []).map((m) => { const o = new Option(m.label || m.id, m.id); return o; })); els.model.disabled = false; els.modelNote.textContent = "回答由所选模型生成，并以 ATNP 文献证据为依据。"; } catch (_) { els.model.replaceChildren(new Option("使用默认模型", "")); } }

@@ -25,6 +25,12 @@ from app.budget_errors import (  # noqa: E402
     public_budget_error,
     public_budget_sse_error,
 )
+from app.provider_errors import (  # noqa: E402
+    MODEL_CONTENT_REJECTED_CODE,
+    ProviderPolicyError,
+    public_model_error,
+    public_model_sse_error,
+)
 from app.claim_validator import validate_answer_claims  # noqa: E402
 from app.relation_multihop import verify_compound_relations  # noqa: E402
 from app.search_agent import run_search_agent  # noqa: E402
@@ -130,6 +136,71 @@ class BudgetPropagationTests(unittest.TestCase):
         with self.assertRaises(BudgetExceededError):
             route_question("What does curcumin target?", None, judge)
         judge.assert_called_once()
+
+    def test_provider_policy_error_is_public_safe_and_non_retryable(self):
+        error = ProviderPolicyError("private provider response")
+        status, payload = public_model_error(error)
+        self.assertEqual(status, 422)
+        self.assertEqual(payload["code"], MODEL_CONTENT_REJECTED_CODE)
+        self.assertFalse(payload["retryable"])
+        self.assertNotIn("private provider response", json.dumps(payload))
+        stream = public_model_sse_error(error, "req_policy")
+        self.assertEqual(stream["status_code"], 422)
+        self.assertEqual(stream["code"], MODEL_CONTENT_REJECTED_CODE)
+        self.assertNotIn("answer", stream)
+
+    def test_provider_policy_error_is_not_swallowed_or_retried(self):
+        error = ProviderPolicyError("policy")
+        judge = Mock(side_effect=error)
+        kg_search = Mock(return_value={"edges": [], "evidence": []})
+        with self.assertRaises(ProviderPolicyError):
+            run_search_agent(
+                question="What does curcumin target?",
+                compound="Curcumin",
+                intent="mechanism",
+                judge=judge,
+                kg_search=kg_search,
+                max_rounds=2,
+                max_recovery_attempts=2,
+            )
+        judge.assert_called_once()
+        kg_search.assert_not_called()
+
+        router = Mock(side_effect=error)
+        with self.assertRaises(ProviderPolicyError):
+            route_question("What does curcumin target?", None, router)
+        router.assert_called_once()
+
+        validator = Mock(side_effect=error)
+        references = [{
+            "id": "R1",
+            "title": "Mock paper",
+            "evidence": [{
+                "evidence_id": "E1",
+                "sentence": "Curcumin inhibited STAT3.",
+                "relation": "targets",
+                "target": "STAT3",
+            }],
+        }]
+        with self.assertRaises(ProviderPolicyError):
+            validate_answer_claims(
+                "Curcumin inhibits STAT3 [R1].",
+                references,
+                validator,
+                compound="Curcumin",
+            )
+        validator.assert_called_once()
+
+    def test_provider_policy_frontend_and_api_contracts_are_safe(self):
+        api_source = (SERVICE_DIR / "app" / "api.py").read_text(encoding="utf-8")
+        frontend = (
+            REPOSITORY_ROOT / "web" / "static" / "js" / "expert-qa.js"
+        ).read_text(encoding="utf-8")
+        self.assertIn("public_model_error", api_source)
+        self.assertIn("public_model_sse_error", api_source)
+        self.assertIn("model_content_rejected", frontend)
+        self.assertIn("CONTENT_REJECTED_MESSAGE", frontend)
+        self.assertIn("contentRejected", frontend)
 
 
 class FakeJsonResponse:

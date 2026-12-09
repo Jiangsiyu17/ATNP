@@ -25,7 +25,9 @@ from services.expert_qa.app.budget import (
     BudgetUnavailableError,
     MissingPriceError,
     ModelPrice,
+    conservative_input_token_estimate,
 )
+from services.expert_qa.app import provider_errors
 
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / "app" / "model_client.py"
@@ -36,6 +38,8 @@ ENVIRONMENT_KEYS = {
     "ATNP_LLM_ALLOWED_MODELS",
     "ATNP_LLM_MAX_CONCURRENCY",
     "ATNP_LLM_CONCURRENCY_WAIT_SECONDS",
+    "ATNP_LLM_ENABLE_THINKING",
+    "ATNP_LLM_MAX_PRICED_INPUT_TOKENS",
     "ATNP_API_BUDGET_ENABLED",
     "ATNP_API_DAILY_BUDGET_CNY",
     "ATNP_API_BUDGET_TIMEZONE",
@@ -101,6 +105,7 @@ def load_client(environment=None):
     budget.BudgetError = BudgetError
     budget.BudgetManager = BudgetManager
     budget.BudgetUnavailableError = BudgetUnavailableError
+    budget.conservative_input_token_estimate = conservative_input_token_estimate
     requests = types.ModuleType("requests")
     requests.RequestException = FakeRequestException
     requests.Timeout = FakeTimeout
@@ -111,7 +116,7 @@ def load_client(environment=None):
     app_package.__path__ = []
 
     names = (
-        "app", "app.budget", "app.performance", "app.request_queue",
+        "app", "app.budget", "app.performance", "app.provider_errors", "app.request_queue",
         "requests",
     )
     previous_modules = {name: sys.modules.get(name) for name in names}
@@ -119,6 +124,7 @@ def load_client(environment=None):
         "app": app_package,
         "app.budget": budget,
         "app.performance": performance,
+        "app.provider_errors": provider_errors,
         "app.request_queue": request_queue,
         "requests": requests,
     })
@@ -340,8 +346,51 @@ class ModelClientBudgetIntegrationTests(unittest.TestCase):
         })
 
         client.call_llm("x", max_tokens=1)
+        reservation = next(iter(self._reservations(manager)))
+        self.assertEqual(reservation.charged_micros, 2000)
+        self.assertEqual(reservation.actual_output_tokens, 1000)
+        self.assertIn("actual_exceeded_reservation", reservation.outcome)
         self.assertEqual(manager.status().consumed_micros, 2000)
         self.assertEqual(manager.status().overspent_micros, 1700)
+        with self.assertRaises(BudgetExceededError):
+            client.call_llm("second", max_tokens=1)
+        self.assertEqual(requests.post.call_count, 1)
+
+    def test_autodl_usage_uses_configured_prices(self):
+        client, requests, _ = self.load()
+        manager = self.manager(price=ModelPrice("1.20", "7.20"))
+        self.install_manager(client, manager)
+        requests.post.return_value = self.response({
+            "prompt_tokens": 100,
+            "completion_tokens": 20,
+        })
+
+        client.call_llm("prompt", max_tokens=64)
+        reservation = next(iter(self._reservations(manager)))
+        self.assertEqual(reservation.charged_micros, 264)
+        self.assertEqual(reservation.actual_input_tokens, 100)
+        self.assertEqual(reservation.actual_output_tokens, 20)
+
+    def test_sensitive_words_error_is_conservatively_settled_once(self):
+        client, requests, _ = self.load()
+        manager = self.manager()
+        self.install_manager(client, manager)
+        requests.post.return_value = FakeResponse(
+            {
+                "error": {
+                    "code": "sensitive_words_detected",
+                    "message": "provider-private-message",
+                }
+            },
+            status_code=400,
+        )
+
+        with self.assertRaises(provider_errors.ProviderPolicyError):
+            client.call_llm("biomedical prompt", max_tokens=5)
+        reservation = next(iter(self._reservations(manager)))
+        self.assertEqual(reservation.status, "conservative")
+        self.assertIn("ProviderPolicyError_after_send", reservation.outcome)
+        requests.post.assert_called_once()
 
     def test_missing_price_configuration_blocks_http(self):
         client, requests, _ = self.load()

@@ -21,8 +21,10 @@ from app.budget import (
     BudgetError,
     BudgetManager,
     BudgetUnavailableError,
+    conservative_input_token_estimate,
 )
 from app.performance import model_span
+from app.provider_errors import ModelInputLimitError, ProviderPolicyError
 from app.request_queue import check_cancelled
 
 
@@ -107,6 +109,26 @@ LLM_HEALTHCHECK_MODE = _environment(
 if LLM_HEALTHCHECK_MODE not in {"models", "configuration"}:
     raise ValueError(
         "ATNP_LLM_HEALTHCHECK_MODE must be models or configuration"
+    )
+
+_thinking_value = os.getenv("ATNP_LLM_ENABLE_THINKING")
+LLM_ENABLE_THINKING = (
+    None
+    if _thinking_value is None or not _thinking_value.strip()
+    else _boolean("ATNP_LLM_ENABLE_THINKING", _thinking_value)
+)
+OPENAI_COMPATIBLE_PRICED_INPUT_LIMIT = 128_000
+LLM_MAX_PRICED_INPUT_TOKENS = _positive_int(
+    "ATNP_LLM_MAX_PRICED_INPUT_TOKENS",
+    _environment(
+        "ATNP_LLM_MAX_PRICED_INPUT_TOKENS",
+        default=str(OPENAI_COMPATIBLE_PRICED_INPUT_LIMIT),
+    ),
+)
+if LLM_MAX_PRICED_INPUT_TOKENS > OPENAI_COMPATIBLE_PRICED_INPUT_LIMIT:
+    raise ValueError(
+        "ATNP_LLM_MAX_PRICED_INPUT_TOKENS cannot exceed 128000 until a "
+        "higher input pricing tier is configured"
     )
 
 _allowed_value = _environment("ATNP_LLM_ALLOWED_MODELS", default="")
@@ -278,6 +300,21 @@ def _safe_usage(data):
         return {}
 
 
+def _provider_error_code(response):
+    """Read only a stable error code; never retain or expose provider text."""
+    try:
+        data = response.json()
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    error = data.get("error")
+    if not isinstance(error, dict):
+        return None
+    code = error.get("code")
+    return code if isinstance(code, str) else None
+
+
 def get_last_response_metadata():
     """Return a copy of metadata from the latest call in this context."""
     metadata = _last_response_metadata.get()
@@ -320,6 +357,12 @@ def call_llm(
     if type(max_tokens) is not int or max_tokens < 1:
         raise ValueError("max_tokens must be a positive integer")
 
+    estimated_input_tokens = conservative_input_token_estimate(prompt)
+    if estimated_input_tokens > LLM_MAX_PRICED_INPUT_TOKENS:
+        raise ModelInputLimitError(
+            "The request exceeds the configured priced input tier"
+        )
+
     request_timeout = _request_timeout(timeout)
     metadata = {
         "model": model_name,
@@ -348,6 +391,8 @@ def call_llm(
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
+        if LLM_ENABLE_THINKING is not None:
+            payload["enable_thinking"] = LLM_ENABLE_THINKING
         manager = _get_budget_manager()
         reservation = _reserve_budget(
             manager,
@@ -391,6 +436,14 @@ def call_llm(
             if type(http_status) is int and 300 <= http_status < 400:
                 raise ModelResponseError(
                     "Model provider redirects are disabled for billable requests"
+                )
+            if (
+                type(http_status) is int
+                and 400 <= http_status < 500
+                and _provider_error_code(response) == "sensitive_words_detected"
+            ):
+                raise ProviderPolicyError(
+                    "The provider rejected the request under its content policy"
                 )
             response.raise_for_status()
 

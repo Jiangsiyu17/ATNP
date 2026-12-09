@@ -10,6 +10,7 @@ import time
 import duckdb
 
 from app.budget import BudgetError
+from app.provider_errors import NonRetryableModelError
 from app.entity_resolver import DB_PATH, get_unambiguous_compound_terms
 from app.evidence_grounding import filter_evidence_by_compound_attribution
 from app.literature_tools import search_passages, read_passages, INDEX_PATH
@@ -243,7 +244,7 @@ def run_search_agent(*, question, compound, intent, judge, kg_search,
         decision_count += 1
         try:
             raw = judge(prompt)
-        except BudgetError:
+        except (BudgetError, NonRetryableModelError):
             raise
         except Exception as exc:
             if reject_and_recover('controller_error', 'Decision service failed. Return a valid local tool action.',

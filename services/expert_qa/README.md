@@ -54,6 +54,33 @@ disabled for the retained local-vLLM mode. An explicit environment value
 always takes precedence. Missing prices therefore fail closed in the external
 provider deployment path.
 
+### AutoDL OpenAI-compatible configuration
+
+AutoDL uses a base URL that already ends in `/api/v1`, so its request paths
+must be `/chat/completions` and `/models` rather than the provider-neutral
+defaults that include another `/v1`. Keep the API key only in the private
+service environment:
+
+```bash
+export ATNP_LLM_BASE_URL=https://www.autodl.art/api/v1
+export ATNP_LLM_MODEL=Qwen3.5-397B-A17B
+export ATNP_LLM_ALLOWED_MODELS=Qwen3.5-397B-A17B
+export ATNP_LLM_CHAT_PATH=/chat/completions
+export ATNP_LLM_MODELS_PATH=/models
+export ATNP_LLM_ENABLE_THINKING=false
+export ATNP_LLM_MAX_PRICED_INPUT_TOKENS=128000
+export ATNP_API_INPUT_PRICE_CNY_PER_MILLION_TOKENS=1.20
+export ATNP_API_OUTPUT_PRICE_CNY_PER_MILLION_TOKENS=7.20
+```
+
+`ATNP_LLM_ENABLE_THINKING` is optional. When it is unset, the client omits the
+vendor extension entirely for compatibility with other OpenAI-compatible and
+local vLLM backends. The input limit uses a tokenizer-independent conservative
+UTF-8 byte estimate and rejects requests before budget reservation or HTTP when
+the priced 128K tier cannot be guaranteed. Provider content-policy rejections
+are never retried and are returned through a stable, safe public error without
+the provider response body.
+
 ## Evidence reranking modes
 
 `ATNP_RERANK_BACKEND=rules` is the deployment default. It keeps the existing

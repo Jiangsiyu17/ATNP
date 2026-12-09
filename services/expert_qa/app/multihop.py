@@ -4,6 +4,7 @@ import re
 import time
 
 from app.budget import BudgetError
+from app.provider_errors import NonRetryableModelError
 from app.compound_discovery import parse_discovery_question, run_discovery
 from app.context_builder import retrieve_qa_candidates
 from app.dynamic_reranker import rerank_evidence
@@ -219,7 +220,7 @@ def verify_sources(rows, judge):
                              'source_verification': 'supported', 'intent_groups': ['plant_source']})
         return accepted, {'status': 'completed', 'reviewed_count': len(rows), 'supported_count': len(accepted),
                           'source_context_filtered_count': len(rows) - len(records)}
-    except BudgetError:
+    except (BudgetError, NonRetryableModelError):
         raise
     except Exception as exc:
         return [], {'status': 'error', 'reviewed_count': len(rows), 'error_type': type(exc).__name__}
@@ -288,7 +289,7 @@ def run_multihop(question, plan, *, model=None, activity_judge=None, source_judg
             candidate_evidence.extend(scoped(row) for row in candidates)
             pending.extend(scoped(row) for row in selected)
             per_compound[compound] = stats
-        except BudgetError:
+        except (BudgetError, NonRetryableModelError):
             raise
         except Exception as exc:
             per_compound[compound] = {'status': 'retrieval_error', 'error_type': type(exc).__name__}

@@ -39,6 +39,11 @@ from app.model_client import (
     configured_model_items,
     is_model_allowed,
 )
+from app.provider_errors import (
+    NonRetryableModelError,
+    public_model_error,
+    public_model_sse_error,
+)
 # 整个文件真正的问题逻辑
 from app.qa_pipeline import run_qa
 from app.question_parser import suggest_compounds
@@ -306,6 +311,8 @@ def _build_qa_call(payload, progress_callback=None, model_name=None):
 def _stream_error(exc, request_id):
     if isinstance(exc, BudgetError):
         return public_budget_sse_error(exc, request_id)
+    if isinstance(exc, NonRetryableModelError):
+        return public_model_sse_error(exc, request_id)
     if isinstance(exc, requests.Timeout):
         status_code = 504
         detail = "The configured model API timed out while generating a response."
@@ -607,6 +614,9 @@ async def chat(payload: ChatRequest, request: Request = None):
     except BudgetError as exc:
         status_code, detail = public_budget_error(exc)
         raise HTTPException(status_code=status_code, detail=detail) from exc
+    except NonRetryableModelError as exc:
+        status_code, detail = public_model_error(exc)
+        raise HTTPException(status_code=status_code, detail=detail) from exc
     except requests.Timeout as exc:
         raise HTTPException(
             504,
@@ -648,6 +658,10 @@ async def chat_stream(payload: ChatRequest):
     except BudgetError as exc:
         REQUEST_QUEUE.cancel(job)
         status_code, detail = public_budget_error(exc)
+        raise HTTPException(status_code=status_code, detail=detail) from exc
+    except NonRetryableModelError as exc:
+        REQUEST_QUEUE.cancel(job)
+        status_code, detail = public_model_error(exc)
         raise HTTPException(status_code=status_code, detail=detail) from exc
     except requests.RequestException as exc:
         REQUEST_QUEUE.cancel(job)
@@ -698,6 +712,8 @@ async def chat_stream(payload: ChatRequest):
                     except AdmissionError as exc:
                         yield _sse_event('error', {'request_id': request_id, 'status_code': exc.status_code, 'detail': exc.detail})
                     except BudgetError as exc:
+                        yield _sse_event('error', _stream_error(exc, request_id))
+                    except NonRetryableModelError as exc:
                         yield _sse_event('error', _stream_error(exc, request_id))
                     except Exception as exc:
                         LOGGER.exception('Streaming chat failed for %s', request_id)

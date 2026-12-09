@@ -31,6 +31,8 @@ ENVIRONMENT_KEYS = {
     "ATNP_LLM_MODEL_DISCOVERY",
     "ATNP_LLM_HEALTHCHECK_MODE",
     "ATNP_LLM_ALLOWED_MODELS",
+    "ATNP_LLM_ENABLE_THINKING",
+    "ATNP_LLM_MAX_PRICED_INPUT_TOKENS",
     "ATNP_QUEUE_MAX_RUNNING",
     "VLLM_BASE_URL",
     "VLLM_API_KEY",
@@ -104,6 +106,23 @@ def load_client(environment=None):
     budget.BudgetError = BudgetError
     budget.BudgetManager = DisabledBudgetManager
     budget.BudgetUnavailableError = BudgetUnavailableError
+    budget.conservative_input_token_estimate = (
+        lambda text, overhead_tokens=32: len(text.encode("utf-8")) + overhead_tokens
+    )
+    provider_errors = types.ModuleType("app.provider_errors")
+
+    class NonRetryableModelError(RuntimeError):
+        pass
+
+    class ModelInputLimitError(NonRetryableModelError):
+        pass
+
+    class ProviderPolicyError(NonRetryableModelError):
+        pass
+
+    provider_errors.NonRetryableModelError = NonRetryableModelError
+    provider_errors.ModelInputLimitError = ModelInputLimitError
+    provider_errors.ProviderPolicyError = ProviderPolicyError
     requests = types.ModuleType("requests")
     requests.Timeout = FakeTimeout
     requests.RequestException = FakeRequestException
@@ -115,7 +134,7 @@ def load_client(environment=None):
     previous_modules = {
         name: sys.modules.get(name)
         for name in (
-            "app", "app.budget", "app.performance", "app.request_queue",
+            "app", "app.budget", "app.performance", "app.provider_errors", "app.request_queue",
             "requests",
         )
     }
@@ -123,6 +142,7 @@ def load_client(environment=None):
         "app": app_package,
         "app.budget": budget,
         "app.performance": performance,
+        "app.provider_errors": provider_errors,
         "app.request_queue": request_queue,
         "requests": requests,
     })
@@ -202,6 +222,7 @@ class ModelClientMockTests(unittest.TestCase):
             "temperature": 0.2,
             "max_tokens": 321,
         })
+        self.assertNotIn("enable_thinking", call.kwargs["json"])
         self.assertEqual(client.get_last_response_metadata(), {
             "model": "test-model",
             "usage": usage,
@@ -325,6 +346,72 @@ class ModelClientMockTests(unittest.TestCase):
         with self.assertRaises(FakeRequestException):
             client.call_llm("prompt")
         requests.post.assert_called_once()
+
+    def test_autodl_explicitly_disables_thinking(self):
+        client, requests, _ = self.load({
+            "ATNP_LLM_BASE_URL": "https://www.autodl.art/api/v1",
+            "ATNP_LLM_MODEL": "Qwen3.5-397B-A17B",
+            "ATNP_LLM_ALLOWED_MODELS": "Qwen3.5-397B-A17B",
+            "ATNP_LLM_CHAT_PATH": "/chat/completions",
+            "ATNP_LLM_MODELS_PATH": "/models",
+            "ATNP_LLM_ENABLE_THINKING": "false",
+        })
+        requests.post.return_value = FakeResponse({
+            "choices": [{"message": {"content": "ok"}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 4},
+        })
+
+        self.assertEqual(client.call_llm("prompt", max_tokens=64), "ok")
+        call = requests.post.call_args
+        self.assertEqual(
+            call.args[0],
+            "https://www.autodl.art/api/v1/chat/completions",
+        )
+        self.assertIs(call.kwargs["json"]["enable_thinking"], False)
+        self.assertEqual(call.kwargs["json"]["max_tokens"], 64)
+
+    def test_sensitive_words_error_is_safe_and_never_retried(self):
+        client, requests, _ = self.load({
+            "ATNP_LLM_API_KEY": "mock-private-key",
+        })
+        requests.post.return_value = FakeResponse(
+            {
+                "error": {
+                    "code": "sensitive_words_detected",
+                    "message": "private provider response body",
+                }
+            },
+            status_code=400,
+            error=FakeRequestException("raw provider error"),
+        )
+
+        with self.assertRaises(client.ProviderPolicyError) as raised:
+            client.call_llm("ordinary biomedical question")
+        requests.post.assert_called_once()
+        rendered = str(raised.exception)
+        self.assertNotIn("private provider response body", rendered)
+        self.assertNotIn("mock-private-key", rendered)
+
+    def test_priced_input_limit_blocks_before_http(self):
+        client, requests, _ = self.load({
+            "ATNP_LLM_MAX_PRICED_INPUT_TOKENS": "64",
+        })
+        with self.assertRaises(client.ModelInputLimitError):
+            client.call_llm("x" * 33)
+        requests.post.assert_not_called()
+
+    def test_default_128k_pricing_boundary_is_conservative(self):
+        client, requests, _ = self.load()
+        requests.post.return_value = FakeResponse({
+            "choices": [{"message": {"content": "ok"}}]
+        })
+        within_limit = "x" * (128_000 - 32)
+
+        self.assertEqual(client.call_llm(within_limit, max_tokens=1), "ok")
+        with self.assertRaises(client.ModelInputLimitError):
+            client.call_llm(within_limit + "x", max_tokens=1)
+        requests.post.assert_called_once()
+        self.assertEqual(client.LLM_MAX_PRICED_INPUT_TOKENS, 128_000)
 
     def test_invalid_provider_response_has_sanitised_error(self):
         client, requests, _ = self.load()

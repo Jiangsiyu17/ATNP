@@ -677,6 +677,9 @@ class BudgetManager:
                     charged_micros = calculate_cost_micros(
                         actual_input, actual_output, price
                     )
+                recorded_outcome = str(outcome or status)
+                if charged_micros > row["reserved_micros"]:
+                    recorded_outcome += "_actual_exceeded_reservation"
                 connection.execute(
                     """UPDATE budget_reservations
                        SET status = ?, charged_micros = ?,
@@ -688,7 +691,7 @@ class BudgetManager:
                         charged_micros,
                         actual_input,
                         actual_output,
-                        str(outcome or status),
+                        recorded_outcome,
                         timestamp,
                         reservation_id,
                     ),
