@@ -1,5 +1,11 @@
 from django.urls import path, re_path
 from . import views, views_plants, knowledge_views, agent_views
+from .auth_views import (
+    deepmass_login,
+    deepmass_logout,
+    deepmass_required
+)
+
 
 urlpatterns = [
     path('compound/list/', views.compound_list, name='compound_list'),
@@ -13,13 +19,27 @@ urlpatterns = [
     path("api/plant/<str:latin_name>/", views_plants.plant_detail_api),
 
     path('', views.home, name='home'),
-    path('search/', views.search, name='search'),
-    path('knowledge/', knowledge_views.knowledge_search, name='knowledge_search'),
-    path('expert-qa/', agent_views.expert_qa, name='expert_qa'),
-    path('expert-qa/api/health', agent_views.agent_health, name='expert_qa_health'),
-    path('expert-qa/api/models', agent_views.agent_models, name='expert_qa_models'),
-    path('expert-qa/api/chat/stream', agent_views.agent_chat_stream, name='expert_qa_chat_stream'),
-    path('expert-qa/api/chat/<str:request_id>/cancel', agent_views.agent_chat_cancel, name='expert_qa_chat_cancel'),
+    path('search/', deepmass_required(views.search), name='search'),
+    path('knowledge/', deepmass_required(knowledge_views.knowledge_search), name='knowledge_search'),
+    path('expert-qa/',
+        deepmass_required(agent_views.expert_qa),
+        name='expert_qa'),
+
+    path('expert-qa/api/health',
+        deepmass_required(agent_views.agent_health, api=True),
+        name='expert_qa_health'),
+
+    path('expert-qa/api/models',
+        deepmass_required(agent_views.agent_models, api=True),
+        name='expert_qa_models'),
+
+    path('expert-qa/api/chat/stream',
+        deepmass_required(agent_views.agent_chat_stream, api=True),
+        name='expert_qa_chat_stream'),
+
+    path('expert-qa/api/chat/<str:request_id>/cancel',
+        deepmass_required(agent_views.agent_chat_cancel, api=True),
+        name='expert_qa_chat_cancel'),
 
     re_path(r"^plant/(?P<latin_name>[^/]+)/(?P<compound_id>[^/]+)/$",
             views_plants.plant_compound_detail, name="plant_compound_detail"),
@@ -28,14 +48,36 @@ urlpatterns = [
          views.similar_compare, name="similar_compare"),
 
     # Structure Query
-    path("structure-query/", views.structure_query, name="structure_query"),
-    path("structure-query/result/", views.structure_search, name="structure_result"),
+    path("structure-query/",
+        deepmass_required(views.structure_query),
+        name="structure_query"),
 
-    path('molecular_weight_query/', views.molecular_weight_query, name='molecular_weight_query'),
-    path('molecular_weight_search/', views.molecular_weight_search, name='molecular_weight_search'),
-    path("mw/api/", views.mw_api, name="mw_api"),
+    path("structure-query/result/",
+        deepmass_required(views.structure_search),
+        name="structure_result"),
 
-    path('msms_search/', views.msms_search, name='msms_search'),
-    path('msms_result/', views.msms_result, name='msms_result'),
+    path('molecular_weight_query/',
+        deepmass_required(views.molecular_weight_query),
+        name='molecular_weight_query'),
+
+    path('molecular_weight_search/',
+        deepmass_required(views.molecular_weight_search),
+        name='molecular_weight_search'),
+
+    path("mw/api/",
+        deepmass_required(views.mw_api, api=True),
+        name="mw_api"),
+
+    path('msms_search/',
+        deepmass_required(views.msms_search),
+        name='msms_search'),
+
+    path('msms_result/',
+        deepmass_required(views.msms_result),
+        name='msms_result'),
+
+    # ================= 登录与退出 =================
+    path("login/", deepmass_login, name="deepmass_login"),
+    path("logout/", deepmass_logout, name="deepmass_logout"),
 
 ]
