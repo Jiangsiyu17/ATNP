@@ -1,8 +1,15 @@
 window.atnpSseClient = (() => {
+  function csrfToken() {
+    return document.querySelector("#qa-form input[name='csrfmiddlewaretoken']")?.value || "";
+  }
+  function postHeaders(headers = {}) {
+    const token = csrfToken();
+    return token ? {...headers, "X-CSRFToken": token} : headers;
+  }
   function requestError(status, payload, fallback) {
     const nested = payload && typeof payload.detail === "object" ? payload.detail : payload;
     const code = nested?.code || null;
-    const message = nested?.message || (typeof payload?.detail === "string" ? payload.detail : fallback);
+    const message = nested?.message || payload?.error || (typeof payload?.detail === "string" ? payload.detail : fallback);
     const error = new Error(message);
     error.status = status;
     error.code = code;
@@ -36,7 +43,8 @@ window.atnpSseClient = (() => {
   async function ask(options) {
     const apiBase = options.apiBase || "/expert-qa/api";
     const response = await fetch(`${apiBase}/chat/stream`, {
-      method: "POST", headers: {"Content-Type": "application/json"}, signal: options.signal,
+      method: "POST", credentials: "same-origin",
+      headers: postHeaders({"Content-Type": "application/json"}), signal: options.signal,
       body: JSON.stringify({
         question: options.question, conversation_id: options.conversationId,
         context_compound: options.contextCompound || null, model: options.model || null,
@@ -57,8 +65,11 @@ window.atnpSseClient = (() => {
     return result;
   }
   async function cancel(requestId, cancelToken, apiBase = "/expert-qa/api") {
-    const response = await fetch(`${apiBase}/chat/${encodeURIComponent(requestId)}/cancel`, {method: "POST", headers: {"X-Cancel-Token": cancelToken}});
-    if (!response.ok) throw new Error(`取消失败（HTTP ${response.status}）`);
+    const response = await fetch(`${apiBase}/chat/${encodeURIComponent(requestId)}/cancel`, {
+      method: "POST", credentials: "same-origin",
+      headers: postHeaders({"X-Cancel-Token": cancelToken})
+    });
+    if (!response.ok) { let payload = null; try { payload = await response.json(); } catch (_) {} throw requestError(response.status, payload, `Cancel failed (HTTP ${response.status}).`); }
     return response.json();
   }
   return {ask, cancel};

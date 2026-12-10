@@ -17,7 +17,10 @@
   const SERVICE_UNAVAILABLE_MESSAGE = "The Expert Q&A service is temporarily unavailable. Please try again later.";
   const CONTENT_REJECTED_MESSAGE = "The model service could not process this request because of its content policy. Please revise the question and try again.";
   const INPUT_TOO_LARGE_MESSAGE = "The Expert Q&A request is too large for the configured model pricing tier. Please shorten the question and try again.";
+  const AUTH_REQUIRED_MESSAGE = "Your DeepMASS session has expired. Please sign in again.";
+  const CSRF_FAILED_MESSAGE = "Security verification failed. Please refresh the page and try again.";
   let conversations = load(), active = null, controller = null, requestMeta = null, progressEvents = [], lastQuestion = "", answerText = "";
+  let retryAction = "retry";
 
   function load() {
     // Remove data written by older versions of this page once, then never
@@ -29,6 +32,10 @@
   function id() { return `conv_${Date.now()}_${Math.random().toString(16).slice(2)}`; }
   function esc(value) { const d = document.createElement("div"); d.textContent = value || ""; return d.innerHTML; }
   function showErrorMessage(message) { els.errorText.replaceChildren(); String(message || SERVICE_UNAVAILABLE_MESSAGE).split("\n").forEach((line, index) => { if (index) els.errorText.append(document.createElement("br")); if (line) els.errorText.append(document.createTextNode(line)); }); }
+  function setRetryAction(action = "retry") {
+    retryAction = action;
+    els.retry.textContent = action === "login" ? "Sign in again" : action === "refresh" ? "Refresh page" : "Try again";
+  }
   function renderHistory() {
     els.history.replaceChildren(); els.empty.hidden = conversations.length > 0;
     conversations.forEach((c) => { const b = document.createElement("button"); b.textContent = c.title; b.className = c.id === active ? "active" : ""; b.onclick = () => open(c.id); els.history.append(b); });
@@ -115,6 +122,7 @@
     // A request id is still sent to the backend so cancellation and tracing
     // work, but it is not used to restore a client-side conversation.
     active = id();
+    setRetryAction();
     els.welcome.hidden = true; els.conversation.hidden = false; els.question.textContent = question; els.answer.hidden = true; els.error.hidden = true; els.retry.hidden = false; els.progress.hidden = false; els.progress.classList.remove("completed"); progressEvents = []; renderProgress(); els.progressText.textContent = "正在连接问答服务…"; els.input.value = ""; els.input.style.height = "auto"; requestMeta = null; controller = new AbortController(); setGenerating(true);
     try {
       const result = await window.atnpSseClient.ask({
@@ -123,7 +131,7 @@
         onProgress: (progress) => { updateProgress(progress); }
       });
       if (!controller.signal.aborted) showResult(question, result);
-    } catch (error) { if (error.name !== "AbortError") { const dailyBudgetExhausted = error.code === "daily_api_budget_exhausted"; const contentRejected = error.code === "model_content_rejected"; const inputTooLarge = error.code === "model_input_too_large"; els.progress.hidden = true; els.error.hidden = false; els.answer.hidden = true; els.retry.hidden = dailyBudgetExhausted || contentRejected || inputTooLarge; if (dailyBudgetExhausted) showErrorMessage(DAILY_BUDGET_MESSAGE); else if (contentRejected) showErrorMessage(CONTENT_REJECTED_MESSAGE); else if (inputTooLarge) showErrorMessage(INPUT_TOO_LARGE_MESSAGE); else if (error.code === "api_budget_service_unavailable" || error.code === "expert_qa_service_unavailable") showErrorMessage(SERVICE_UNAVAILABLE_MESSAGE); else showErrorMessage(error.message); } }
+    } catch (error) { if (error.name !== "AbortError") { const authRequired = error.status === 401; const csrfFailed = error.status === 403; const dailyBudgetExhausted = error.code === "daily_api_budget_exhausted"; const contentRejected = error.code === "model_content_rejected"; const inputTooLarge = error.code === "model_input_too_large"; els.progress.hidden = true; els.error.hidden = false; els.answer.hidden = true; els.retry.hidden = dailyBudgetExhausted || contentRejected || inputTooLarge; if (authRequired) { setRetryAction("login"); showErrorMessage(AUTH_REQUIRED_MESSAGE); } else if (csrfFailed) { setRetryAction("refresh"); showErrorMessage(CSRF_FAILED_MESSAGE); } else if (dailyBudgetExhausted) showErrorMessage(DAILY_BUDGET_MESSAGE); else if (contentRejected) showErrorMessage(CONTENT_REJECTED_MESSAGE); else if (inputTooLarge) showErrorMessage(INPUT_TOO_LARGE_MESSAGE); else if (error.code === "api_budget_service_unavailable" || error.code === "expert_qa_service_unavailable") showErrorMessage(SERVICE_UNAVAILABLE_MESSAGE); else showErrorMessage(error.message); } }
     finally {
       if (controller?.signal.aborted) {
         els.answer.hidden = true;
@@ -204,6 +212,14 @@
     } else {
       alert("自动复制失败，请手动选择回答内容进行复制。");
     }
-  }; els.retry.onclick = () => ask(lastQuestion);
+  }; els.retry.onclick = () => {
+    if (retryAction === "login") {
+      window.location.assign(`/login/?next=${encodeURIComponent(window.location.pathname + window.location.search)}`);
+    } else if (retryAction === "refresh") {
+      window.location.reload();
+    } else {
+      ask(lastQuestion);
+    }
+  };
   renderHistory(); loadModels(); health();
 })();

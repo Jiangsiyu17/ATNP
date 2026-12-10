@@ -1,9 +1,101 @@
+import json
+from pathlib import Path
+from unittest.mock import Mock, patch
+
 from django.core.paginator import Paginator
 from django.template.loader import render_to_string
-from django.test import RequestFactory, SimpleTestCase, TestCase
+from django.test import Client, RequestFactory, SimpleTestCase, TestCase
 from django.urls import reverse
 
 from .models import CompoundLibrary
+
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+
+
+class ExpertQaCsrfTests(TestCase):
+    def setUp(self):
+        self.client = Client(enforce_csrf_checks=True)
+        session = self.client.session
+        session["deepmass_token"] = "test-session-token"
+        session["deepmass_user"] = "tester@example.org"
+        session.save()
+
+    @patch("web.auth_views.verify_token", return_value="tester@example.org")
+    def test_expert_qa_page_generates_template_csrf_token(self, _verify):
+        response = self.client.get(reverse("expert_qa"), secure=True)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'name="csrfmiddlewaretoken"')
+        self.assertTrue(response.cookies.get("csrftoken"))
+
+    @patch("web.agent_views.requests.post")
+    @patch("web.auth_views.verify_token", return_value="tester@example.org")
+    def test_stream_post_requires_and_accepts_csrf_header(self, _verify, upstream_post):
+        page = self.client.get(reverse("expert_qa"), secure=True)
+        token = page.cookies["csrftoken"].value
+        url = reverse("expert_qa_chat_stream")
+        body = json.dumps({"question": "test"})
+
+        rejected = self.client.post(url, body, content_type="application/json", secure=True)
+        self.assertEqual(rejected.status_code, 403)
+        upstream_post.assert_not_called()
+
+        upstream = Mock(status_code=200)
+        upstream.iter_content.return_value = iter(())
+        upstream_post.return_value = upstream
+        accepted = self.client.post(
+            url, body, content_type="application/json", secure=True,
+            HTTP_X_CSRFTOKEN=token,
+        )
+        self.assertEqual(accepted.status_code, 200)
+        list(accepted.streaming_content)
+        upstream_post.assert_called_once()
+
+    @patch("web.agent_views.requests.post")
+    @patch("web.auth_views.verify_token", return_value="tester@example.org")
+    def test_cancel_post_requires_and_accepts_csrf_header(self, _verify, upstream_post):
+        page = self.client.get(reverse("expert_qa"), secure=True)
+        token = page.cookies["csrftoken"].value
+        url = reverse("expert_qa_chat_cancel", args=["request-1"])
+
+        rejected = self.client.post(url, secure=True, HTTP_X_CANCEL_TOKEN="cancel-token")
+        self.assertEqual(rejected.status_code, 403)
+        upstream_post.assert_not_called()
+
+        upstream = Mock(status_code=200)
+        upstream.json.return_value = {"status": "cancelled"}
+        upstream_post.return_value = upstream
+        accepted = self.client.post(
+            url, secure=True, HTTP_X_CSRFTOKEN=token,
+            HTTP_X_CANCEL_TOKEN="cancel-token",
+        )
+        self.assertEqual(accepted.status_code, 200)
+        self.assertEqual(accepted.json()["status"], "cancelled")
+        upstream_post.assert_called_once()
+
+
+class ExpertQaJavascriptContractTests(SimpleTestCase):
+    def test_sse_and_cancel_posts_include_csrf_and_same_origin_credentials(self):
+        source = (REPOSITORY_ROOT / "web" / "static" / "js" / "atnp-sse-client.js").read_text(
+            encoding="utf-8"
+        )
+
+        self.assertIn("input[name='csrfmiddlewaretoken']", source)
+        self.assertIn('"X-CSRFToken": token', source)
+        self.assertEqual(source.count('credentials: "same-origin"'), 2)
+
+    def test_401_and_403_have_safe_actions_and_english_messages(self):
+        source = (REPOSITORY_ROOT / "web" / "static" / "js" / "expert-qa.js").read_text(
+            encoding="utf-8"
+        )
+
+        self.assertIn("error.status === 401", source)
+        self.assertIn("error.status === 403", source)
+        self.assertIn("Your DeepMASS session has expired. Please sign in again.", source)
+        self.assertIn("Security verification failed. Please refresh the page and try again.", source)
+        self.assertIn('setRetryAction("login")', source)
+        self.assertIn('setRetryAction("refresh")', source)
 
 
 class PaginationComponentTests(SimpleTestCase):

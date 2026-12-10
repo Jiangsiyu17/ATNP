@@ -35,9 +35,9 @@
         <div id="qa-error" class="qa-error" hidden><b>无法完成回答</b><p id="qa-error-text"></p><button id="qa-retry" type="button">重新尝试</button></div>
       </div>
     </section>
-    <footer class="qa-composer-wrap"><form id="qa-form" class="qa-composer"><textarea id="qa-input" rows="1" maxlength="2000" placeholder="询问天然产物的作用，或按疾病／功能寻找化合物…" required></textarea><div><label>模型 <select id="qa-model" disabled><option>读取中…</option></select></label><button id="qa-send" type="submit" aria-label="发送">↑</button></div></form><small id="qa-model-note">回答以 ATNP 文献证据为依据，请结合原始文献判断。</small></footer>
+    <footer class="qa-composer-wrap"><form id="qa-form" class="qa-composer">{% csrf_token %}<textarea id="qa-input" rows="1" maxlength="2000" placeholder="询问天然产物的作用，或按疾病／功能寻找化合物…" required></textarea><div><label>模型 <select id="qa-model" disabled><option>读取中…</option></select></label><button id="qa-send" type="submit" aria-label="发送">↑</button></div></form><small id="qa-model-note">回答以 ATNP 文献证据为依据，请结合原始文献判断。</small></footer>
   </main>
 </div>
 {% endblock %}
 
-{% block extra_js %}<script src="{% static 'js/atnp-sse-client.js' %}?v=3"></script><script src="{% static 'js/expert-qa.js' %}?v=6"></script>{% endblock %}
+{% block extra_js %}<script src="{% static 'js/atnp-sse-client.js' %}?v=4"></script><script src="{% static 'js/expert-qa.js' %}?v=7"></script>{% endblock %}
