@@ -2,6 +2,12 @@ window.atnpSseClient = (() => {
   function csrfToken() {
     return document.querySelector("#qa-form input[name='csrfmiddlewaretoken']")?.value || "";
   }
+  function sameOriginUrl(url) {
+    if (new URL(url, window.location.href).origin !== window.location.origin) {
+      throw new Error("Cross-origin QA request is not allowed.");
+    }
+    return url;
+  }
   function postHeaders(headers = {}) {
     const token = csrfToken();
     return token ? {...headers, "X-CSRFToken": token} : headers;
@@ -42,7 +48,7 @@ window.atnpSseClient = (() => {
   }
   async function ask(options) {
     const apiBase = options.apiBase || "/expert-qa/api";
-    const response = await fetch(`${apiBase}/chat/stream`, {
+    const response = await fetch(sameOriginUrl(`${apiBase}/chat/stream`), {
       method: "POST", credentials: "same-origin",
       headers: postHeaders({"Content-Type": "application/json"}), signal: options.signal,
       body: JSON.stringify({
@@ -65,7 +71,7 @@ window.atnpSseClient = (() => {
     return result;
   }
   async function cancel(requestId, cancelToken, apiBase = "/expert-qa/api") {
-    const response = await fetch(`${apiBase}/chat/${encodeURIComponent(requestId)}/cancel`, {
+    const response = await fetch(sameOriginUrl(`${apiBase}/chat/${encodeURIComponent(requestId)}/cancel`), {
       method: "POST", credentials: "same-origin",
       headers: postHeaders({"X-Cancel-Token": cancelToken})
     });

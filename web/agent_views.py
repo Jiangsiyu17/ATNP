@@ -4,7 +4,7 @@ import os
 import requests
 from django.http import JsonResponse, StreamingHttpResponse
 from django.shortcuts import render
-from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.csrf import ensure_csrf_cookie
 
 
 def _agent_url(path):
@@ -12,6 +12,7 @@ def _agent_url(path):
     return f"{base}/expert-qa/api/{path.lstrip('/')}"
 
 
+@ensure_csrf_cookie
 def expert_qa(request):
     return render(request, "web/expert_qa.html")
 
@@ -45,7 +46,6 @@ def agent_models(request):
         return _upstream_error(exc)
 
 
-@csrf_exempt
 def agent_chat_stream(request):
     if request.method != "POST":
         return JsonResponse({"detail": "Only POST is supported."}, status=405)
@@ -82,7 +82,6 @@ def agent_chat_stream(request):
         return _upstream_error(exc)
 
 
-@csrf_exempt
 def agent_chat_cancel(request, request_id):
     if request.method != "POST":
         return JsonResponse({"detail": "Only POST is supported."}, status=405)
