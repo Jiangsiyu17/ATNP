@@ -85,24 +85,74 @@
   }
   function open(cid) { const c = conversations.find((x) => x.id === cid); if (!c) return; active = cid; const turn = c.turns.at(-1); els.turns.replaceChildren(); c.turns.slice(0, -1).forEach((t) => { const p = document.createElement("p"); p.className = "qa-question"; p.innerHTML = `<small>你的问题</small><br>${esc(t.question)}`; els.turns.append(p); }); if (turn) showResult(turn.question, turn.result); renderHistory(); }
   function sse(response, onEvent) { const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = ""; return (async () => { while (true) { const { value, done } = await reader.read(); buffer += decoder.decode(value || new Uint8Array(), { stream: !done }); const blocks = buffer.split("\n\n"); buffer = blocks.pop() || ""; blocks.forEach((block) => { let event = "message", data = ""; block.split("\n").forEach((line) => { if (line.startsWith("event:")) event = line.slice(6).trim(); if (line.startsWith("data:")) data += line.slice(5).trim(); }); if (data) { try { onEvent(event, JSON.parse(data)); } catch (_) {} } }); if (done) break; } })(); }
+  function setGenerating(generating) {
+    els.send.disabled = false;
+    els.send.type = generating ? "button" : "submit";
+    els.send.textContent = generating ? "■" : "↑";
+    els.send.title = generating ? "停止生成" : "发送";
+    els.send.setAttribute(
+      "aria-label", generating ? "停止生成" : "发送"
+    );
+  }
+
+  function stopGeneration() {
+    if (!controller || controller.signal.aborted) return;
+
+    const currentController = controller;
+    const meta = requestMeta;
+
+    if (meta?.request_id && meta?.cancel_token) {
+      window.atnpSseClient.cancel(
+        meta.request_id, meta.cancel_token
+      ).catch(() => {});
+    }
+
+    currentController.abort();
+  }
+
   async function ask(question) {
     question = question.trim(); if (!question || controller) return; lastQuestion = question;
     // A request id is still sent to the backend so cancellation and tracing
     // work, but it is not used to restore a client-side conversation.
     active = id();
-    els.welcome.hidden = true; els.conversation.hidden = false; els.question.textContent = question; els.answer.hidden = true; els.error.hidden = true; els.retry.hidden = false; els.progress.hidden = false; els.progress.classList.remove("completed"); progressEvents = []; renderProgress(); els.progressText.textContent = "正在连接问答服务…"; els.input.value = ""; els.input.style.height = "auto"; els.send.disabled = true; controller = new AbortController();
+    els.welcome.hidden = true; els.conversation.hidden = false; els.question.textContent = question; els.answer.hidden = true; els.error.hidden = true; els.retry.hidden = false; els.progress.hidden = false; els.progress.classList.remove("completed"); progressEvents = []; renderProgress(); els.progressText.textContent = "正在连接问答服务…"; els.input.value = ""; els.input.style.height = "auto"; requestMeta = null; controller = new AbortController(); setGenerating(true);
     try {
       const result = await window.atnpSseClient.ask({
         question, conversationId: active, model: els.model.value || null, signal: controller.signal,
         onMeta: (meta) => { requestMeta = meta; },
         onProgress: (progress) => { updateProgress(progress); }
       });
-      showResult(question, result);
+      if (!controller.signal.aborted) showResult(question, result);
     } catch (error) { if (error.name !== "AbortError") { const dailyBudgetExhausted = error.code === "daily_api_budget_exhausted"; const contentRejected = error.code === "model_content_rejected"; const inputTooLarge = error.code === "model_input_too_large"; els.progress.hidden = true; els.error.hidden = false; els.answer.hidden = true; els.retry.hidden = dailyBudgetExhausted || contentRejected || inputTooLarge; if (dailyBudgetExhausted) showErrorMessage(DAILY_BUDGET_MESSAGE); else if (contentRejected) showErrorMessage(CONTENT_REJECTED_MESSAGE); else if (inputTooLarge) showErrorMessage(INPUT_TOO_LARGE_MESSAGE); else if (error.code === "api_budget_service_unavailable" || error.code === "expert_qa_service_unavailable") showErrorMessage(SERVICE_UNAVAILABLE_MESSAGE); else showErrorMessage(error.message); } }
-    finally { controller = null; requestMeta = null; els.send.disabled = false; }
+    finally {
+      if (controller?.signal.aborted) {
+        els.answer.hidden = true;
+        els.error.hidden = true;
+        els.progress.hidden = false;
+        els.progress.classList.add("completed");
+        progressEvents = [];
+        renderProgress();
+        els.progressText.textContent = "已停止等待回答";
+      }
+      controller = null;
+      requestMeta = null;
+      setGenerating(false);
+    }
   }
   async function loadModels() { try { const r = await fetch("/expert-qa/api/models"); const d = await r.json(); els.model.replaceChildren(...(d.items || []).map((m) => { const o = new Option(m.label || m.id, m.id); return o; })); els.model.disabled = false; els.modelNote.textContent = "回答由所选模型生成，并以 ATNP 文献证据为依据。"; } catch (_) { els.model.replaceChildren(new Option("使用默认模型", "")); } }
   async function health() { try { const r = await fetch("/expert-qa/api/health"); const d = await r.json(); els.dot.className = d.status === "ok" ? "ok" : ""; els.status.textContent = d.status === "ok" ? "问答服务正常" : "模型服务需要检查"; } catch (_) { els.status.textContent = "无法连接问答服务"; } }
-  els.form.onsubmit = async (e) => { e.preventDefault(); if (controller) { controller.abort(); if (requestMeta?.request_id && requestMeta?.cancel_token) { try { await window.atnpSseClient.cancel(requestMeta.request_id, requestMeta.cancel_token); } catch (_) {} } return; } ask(els.input.value); }; els.input.oninput = () => { els.input.style.height = "auto"; els.input.style.height = `${Math.min(els.input.scrollHeight, 130)}px`; }; els.input.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); els.form.requestSubmit(); } }; document.querySelectorAll("[data-question]").forEach((b) => b.onclick = () => ask(b.dataset.question)); $("qa-new").onclick = () => { active = null; els.welcome.hidden = false; els.conversation.hidden = true; els.turns.replaceChildren(); els.answer.hidden = true; els.error.hidden = true; renderHistory(); }; $("qa-clear").onclick = () => { conversations = []; active = null; els.turns.replaceChildren(); renderHistory(); }; $("qa-menu").onclick = () => els.shell.classList.toggle("qa-open"); $("qa-copy").onclick = () => navigator.clipboard?.writeText(answerText); els.retry.onclick = () => ask(lastQuestion);
+  els.send.onclick = (e) => {
+    if (controller) {
+      e.preventDefault();
+      stopGeneration();
+    }
+  };
+
+  els.form.onsubmit = (e) => {
+    e.preventDefault();
+    if (!controller) ask(els.input.value);
+  };
+
+  els.input.oninput = () => { els.input.style.height = "auto"; els.input.style.height = `${Math.min(els.input.scrollHeight, 130)}px`; }; els.input.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); if (!controller) els.form.requestSubmit(); } }; document.querySelectorAll("[data-question]").forEach((b) => b.onclick = () => ask(b.dataset.question)); $("qa-new").onclick = () => { active = null; els.welcome.hidden = false; els.conversation.hidden = true; els.turns.replaceChildren(); els.answer.hidden = true; els.error.hidden = true; renderHistory(); }; $("qa-clear").onclick = () => { conversations = []; active = null; els.turns.replaceChildren(); renderHistory(); }; $("qa-menu").onclick = () => els.shell.classList.toggle("qa-open"); $("qa-copy").onclick = () => navigator.clipboard?.writeText(answerText); els.retry.onclick = () => ask(lastQuestion);
   renderHistory(); loadModels(); health();
 })();
