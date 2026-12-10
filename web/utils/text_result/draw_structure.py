@@ -1,3 +1,4 @@
+from pathlib import Path as _ATNP_Path
 import os
 from rdkit import Chem
 from rdkit.Chem import Draw
@@ -47,5 +48,5 @@ def parse_mgf_and_plot(mgf_file, output_dir="mgf_structures"):
     print(f"Total {total} spectra processed.")
 
 if __name__ == "__main__":
-    mgf_file = "/data2/jiangsiyu/ATNP_Database/web/utils/text_result/specB.mgf"
+    mgf_file = str(_ATNP_Path(__file__).resolve().parents[3] / 'web/utils/text_result/specB.mgf')
     parse_mgf_and_plot(mgf_file)

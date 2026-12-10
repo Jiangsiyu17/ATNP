@@ -1,3 +1,4 @@
+from pathlib import Path as _ATNP_Path
 import os
 
 def process_mgf(input_path, output_path):
@@ -38,8 +39,8 @@ def process_mgf(input_path, output_path):
 if __name__ == "__main__":
     # 👉 在这里填你的两个 mgf 文件路径
     mgf_files = [
-        "/data2/jiangsiyu/ATNP_Database/5_negative_standards_with_plants_final_clean.mgf",
-        "/data2/jiangsiyu/ATNP_Database/5_positive_standards_with_plants_final_clean.mgf"
+        str(_ATNP_Path(__file__).resolve().parents[0] / '5_negative_standards_with_plants_final_clean.mgf'),
+        str(_ATNP_Path(__file__).resolve().parents[0] / '5_positive_standards_with_plants_final_clean.mgf')
     ]
 
     for input_file in mgf_files:
