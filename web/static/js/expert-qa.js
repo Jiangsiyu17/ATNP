@@ -153,6 +153,57 @@
     if (!controller) ask(els.input.value);
   };
 
-  els.input.oninput = () => { els.input.style.height = "auto"; els.input.style.height = `${Math.min(els.input.scrollHeight, 130)}px`; }; els.input.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); if (!controller) els.form.requestSubmit(); } }; document.querySelectorAll("[data-question]").forEach((b) => b.onclick = () => ask(b.dataset.question)); $("qa-new").onclick = () => { active = null; els.welcome.hidden = false; els.conversation.hidden = true; els.turns.replaceChildren(); els.answer.hidden = true; els.error.hidden = true; renderHistory(); }; $("qa-clear").onclick = () => { conversations = []; active = null; els.turns.replaceChildren(); renderHistory(); }; $("qa-menu").onclick = () => els.shell.classList.toggle("qa-open"); $("qa-copy").onclick = () => navigator.clipboard?.writeText(answerText); els.retry.onclick = () => ask(lastQuestion);
+  els.input.oninput = () => { els.input.style.height = "auto"; els.input.style.height = `${Math.min(els.input.scrollHeight, 130)}px`; }; els.input.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); if (!controller) els.form.requestSubmit(); } }; document.querySelectorAll("[data-question]").forEach((b) => b.onclick = () => ask(b.dataset.question)); $("qa-new").onclick = () => { active = null; els.welcome.hidden = false; els.conversation.hidden = true; els.turns.replaceChildren(); els.answer.hidden = true; els.error.hidden = true; renderHistory(); }; $("qa-clear").onclick = () => { conversations = []; active = null; els.turns.replaceChildren(); renderHistory(); }; $("qa-menu").onclick = () => els.shell.classList.toggle("qa-open"); $("qa-copy").onclick = async () => {
+    const button = $("qa-copy");
+    const content = String(answerText || "");
+
+    if (!content.trim()) {
+      alert("暂无可复制的回答");
+      return;
+    }
+
+    let copied = false;
+
+    // Modern Clipboard API (HTTPS)
+    if (window.isSecureContext && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(content);
+        copied = true;
+      } catch (_) {}
+    }
+
+    // Compatibility fallback (HTTP)
+    if (!copied) {
+      const textarea = document.createElement("textarea");
+      textarea.value = content;
+      textarea.setAttribute("readonly", "");
+      textarea.style.position = "fixed";
+      textarea.style.left = "-9999px";
+      textarea.style.top = "0";
+
+      document.body.appendChild(textarea);
+
+      try {
+        textarea.focus();
+        textarea.select();
+        textarea.setSelectionRange(0, content.length);
+        copied = document.execCommand("copy");
+      } catch (_) {
+        copied = false;
+      } finally {
+        textarea.remove();
+        button.focus();
+      }
+    }
+
+    if (copied) {
+      button.textContent = "已复制";
+      setTimeout(() => {
+        button.textContent = "复制";
+      }, 1500);
+    } else {
+      alert("自动复制失败，请手动选择回答内容进行复制。");
+    }
+  }; els.retry.onclick = () => ask(lastQuestion);
   renderHistory(); loadModels(); health();
 })();
