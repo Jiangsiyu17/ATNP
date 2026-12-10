@@ -12,14 +12,15 @@ from app.entity_resolver import (
 DERIVATIVE_AFTER_PATTERN = re.compile(
     r"^\s*(?:[-\u2010-\u2015]\s*)?(?:"
     r"(?:derived|based|related|derivatives?|analog(?:ue)?s?|conjugates?|"
-    r"precursors?|metabolites?)\b|"
+    r"precursors?|metabolites?|glycosides?|probes?)\b|"
     r"(?:and\b.{0,100}\b(?:based\s+)?derivatives?\b)|"
     r"(?:\u884d\u751f\u7269|\u7c7b\u4f3c\u7269|\u7c7b\u4f3c\u4f53|\u5076\u8054\u7269|\u524d\u4f53|\u4ee3\u8c22\u7269)"
     r")",
     re.IGNORECASE
 )
 DERIVATIVE_BEFORE_PATTERN = re.compile(
-    r"(?:derivatives?|analog(?:ue)?s?|conjugates?|precursors?|metabolites?)"
+    r"(?:derivatives?|analog(?:ue)?s?|conjugates?|precursors?|metabolites?|"
+    r"glycosides?|probes?)"
     r"\s+of\s*$",
     re.IGNORECASE
 )

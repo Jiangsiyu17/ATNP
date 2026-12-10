@@ -144,6 +144,7 @@ class StructuredPharmacologicalAssessmentTests(unittest.TestCase):
             "effect_keys": ["antimalarial"],
             "strength": "moderate",
             "reason": "established_clinical_use",
+            "study_stage": "clinical",
         })
         self.assertFalse(is_direct_intent_evidence(
             "pharmacological_effect", item, _edge("clinical")

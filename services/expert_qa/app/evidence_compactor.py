@@ -183,14 +183,41 @@ def _reference_key(item):
     return ("evidence_id", str(item.get("evidence_id") or id(item)))
 
 
-def _take_pharmacological(ranked, question, max_evidence, token_budget):
+def _contains_term(text, term):
+    text = unicodedata.normalize("NFKC", str(text or "")).casefold()
+    term = unicodedata.normalize("NFKC", str(term or "")).casefold().strip()
+    if not term:
+        return False
+    if term.isascii():
+        return bool(re.search(r"(?<![a-z0-9])" + re.escape(term)
+                              + r"(?![a-z0-9])", text))
+    return term in text
+
+
+def _matches_disease_constraints(item, disease_constraints):
+    """Require the evidence sentence itself to name the requested disease."""
+
+    if not disease_constraints:
+        return True
+    sentence = item.get("evidence_sentence") or ""
+    return any(
+        _contains_term(sentence, term)
+        for disease in disease_constraints
+        for term in disease.get("terms", [])
+    )
+
+
+def _take_pharmacological(ranked, question, max_evidence, token_budget,
+                          query_constraints=None):
     selected = []
     selected_ids = set()
     effect_counts = Counter()
     paper_counts = Counter()
     estimated_tokens = 0
-    question_type = classify_pharmacological_question(question)
+    question_type = classify_pharmacological_question(question, query_constraints)
     target_keys = set(question_type["target_effect_keys"])
+    target_terms = list(question_type.get("target_effect_terms") or [])
+    disease_constraints = question_type["disease_constraints"]
 
     def keys_for(row):
         return _effect_keys(row[0], row[1], row[2])
@@ -200,6 +227,12 @@ def _take_pharmacological(ranked, question, max_evidence, token_budget):
         item, _edge, assessment = row
         identifier = item.get("evidence_id") or id(item)
         if identifier in selected_ids or len(selected) >= max_evidence:
+            return False
+        if not _matches_disease_constraints(item, disease_constraints):
+            return False
+        if target_terms and not target_keys and not any(
+                _contains_term(item.get("evidence_sentence"), term)
+                for term in target_terms):
             return False
         keys = keys_for(row)
         if target_keys and not target_keys.intersection(keys):
@@ -254,6 +287,11 @@ def _take_pharmacological(ranked, question, max_evidence, token_budget):
     return selected, {
         "question_mode": question_type["mode"],
         "target_effect_keys": sorted(target_keys),
+        "target_effect_terms": target_terms,
+        "disease_constraints": [
+            disease.get("canonical_name") or disease.get("mention")
+            for disease in disease_constraints
+        ],
         "covered_effect_keys": sorted(
             key for key in effect_counts if not key.startswith("unclassified:")
         ),
@@ -295,6 +333,7 @@ def compact_intent_evidence(
     question=None,
     max_evidence=None,
     token_budget=None,
+    query_constraints=None,
 ):
     """Return representative evidence and auditable compaction statistics."""
 
@@ -307,6 +346,17 @@ def compact_intent_evidence(
         ),
         key=lambda pair: -_quality(pair[0])
     )
+    disease_constraints = list((query_constraints or {}).get("diseases") or [])
+    disease_sensitive = intent in {
+        "pharmacological_effect", "anticancer_activity",
+        "anticancer_mechanism", "disease_association", "target_mechanism",
+    }
+    disease_rejected = 0
+    if disease_sensitive and disease_constraints:
+        before = len(ranked)
+        ranked = [pair for pair in ranked
+                  if _matches_disease_constraints(pair[0], disease_constraints)]
+        disease_rejected = before - len(ranked)
 
     if intent == "plant_source":
         direct_ranked = [
@@ -334,6 +384,7 @@ def compact_intent_evidence(
             question=question,
             max_evidence=selection_limit,
             token_budget=selection_budget,
+            query_constraints=query_constraints,
         )
         strategy = "dynamic_pharmacological_coverage"
     elif intent == "compound_identity":
@@ -360,6 +411,12 @@ def compact_intent_evidence(
         "before_estimated_tokens": _estimated_tokens(evidence),
         "after_estimated_tokens": _estimated_tokens(selected)
     }
+    if disease_sensitive:
+        stats["disease_context_rejected_count"] = disease_rejected
+        stats["disease_constraints"] = [
+            disease.get("canonical_name") or disease.get("mention")
+            for disease in disease_constraints
+        ]
     if intent == "pharmacological_effect":
         reason_counts = {}
         role_counts = {}

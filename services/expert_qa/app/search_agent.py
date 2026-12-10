@@ -165,6 +165,8 @@ def run_search_agent(*, question, compound, intent, judge, kg_search,
     leads = {}
     feedback = dict(initial_feedback or {})
     eligible_ids = set(initial_eligible_ids or []) & set(evidence)
+    coverage_sufficient = (bool(feedback.get('sufficient'))
+                           if evaluator else bool(eligible_ids))
     if evidence:
         trace.append({
             'step': 0,
@@ -289,7 +291,16 @@ def run_search_agent(*, question, compound, intent, judge, kg_search,
                         action=action):
                     continue
                 break
-            stop_reason = 'sufficient' if action['evidence_ids'] else 'insufficient'
+            if evaluator and action['evidence_ids'] and not coverage_sufficient:
+                if reject_and_recover(
+                        'insufficient_after_filter',
+                        'Eligible evidence still does not meet deterministic coverage requirements. '
+                        'Search for the stated gap or finish with no IDs.', action=action):
+                    continue
+                break
+            stop_reason = ('sufficient'
+                           if action['evidence_ids'] and coverage_sufficient
+                           else 'insufficient')
             trace.append({'step': step + 1, **action, 'tool_executed': False})
             break
         if tool_calls >= max_rounds:
@@ -341,6 +352,7 @@ def run_search_agent(*, question, compound, intent, judge, kg_search,
                     or [row['evidence_id'] for row in selected]
                 )
                 coverage_assessment = stats.get('coverage_assessment') or {}
+                coverage_sufficient = bool(coverage_assessment.get('sufficient'))
                 feedback = {key: stats.get(key) for key in (
                     'selected_count', 'intent_filtered_count', 'compound_attribution_rejection_reasons', 'cutoff_reason')}
                 feedback['eligible_evidence_ids'] = sorted(eligible_ids)

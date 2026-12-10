@@ -115,7 +115,7 @@ Rules:
 28. Do not add an uncited concluding sentence that repeats cited claims. Either cite the conclusion independently or omit it.
 29. In the plant-source section, state each normalized botanical source concisely and use no more than three representative references for one source fact.
 30. Preserve botanical names exactly as supplied, including author abbreviations and cultivar names. Do NOT translate a Latin botanical name into a Chinese plant name unless that Chinese name is explicitly provided in the evidence. Use the Latin name directly inside a Chinese sentence. This also applies to summaries: do not add inferred Chinese synonyms. Preserve uncertainty and do not add an unsupported "main source" ranking.
-30. In the pharmacological-effect section, report at most six of the strongest distinct effects supported by the supplied evidence. Use one bullet for one effect; do not combine unrelated effects into a single claim.
+30. In the pharmacological-effect section, report only the distinct effects represented by the bounded supplied evidence. Use one bullet for one effect; do not combine unrelated effects into a single claim.
 31. Every pharmacological-effect bullet must carry its own one-to-three independently supporting references. Never place one shared citation block after a list of effects.
 32. Preserve the evidence level in each effect claim: explicitly say review-level report, computational prediction, cell experiment, animal experiment, or clinical finding when the supplied context identifies it.
 33. Prefer direct free-compound experiments over reviews, vague background statements, formulations, complexes, conjugates, and analogues. If only indirect evidence is available, label it instead of strengthening it.
@@ -245,6 +245,18 @@ Rules:
                     lines.append(
                         "Evidence intent groups: "
                         + ", ".join(item["intent_groups"])
+                    )
+                assessment = item.get("evidence_assessment") or {}
+                if assessment:
+                    lines.append(
+                        "Evidence qualification: role={role}; strength={strength}; "
+                        "study_stage={stage}; polarity={polarity}; scope={scope}.".format(
+                            role=assessment.get("evidence_role", "unspecified"),
+                            strength=assessment.get("strength", "unspecified"),
+                            stage=assessment.get("study_stage", "unspecified"),
+                            polarity=assessment.get("polarity", "unknown"),
+                            scope=assessment.get("attribution_scope", "unknown"),
+                        )
                     )
 
                 relations = item.get("relations") or [{

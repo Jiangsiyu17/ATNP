@@ -211,6 +211,7 @@ def _assess_agent_need(intent, selected, stats, edges=None, question=None):
     compaction = stats.get("evidence_compaction") or {}
     question_mode = compaction.get("question_mode")
     target_keys = set(compaction.get("target_effect_keys") or [])
+    target_terms = list(compaction.get("target_effect_terms") or [])
 
     if intent == "pharmacological_effect":
         eligible_effects = {
@@ -242,6 +243,13 @@ def _assess_agent_need(intent, selected, stats, edges=None, question=None):
                 in {"strong", "moderate"}
             ]
             sufficient = bool(target_strong) or bool(target_reliable)
+        elif question_mode == "targeted" and target_terms:
+            target_reliable = [
+                row for row in eligible
+                if row.get("evidence_assessment", {}).get("strength")
+                in {"strong", "moderate"}
+            ]
+            sufficient = bool(target_reliable)
         else:
             sufficient = (
                 len(strong_effects) >= 2
@@ -269,6 +277,7 @@ def _assess_agent_need(intent, selected, stats, edges=None, question=None):
         "score_threshold": threshold,
         "question_mode": question_mode,
         "target_effect_keys": sorted(target_keys),
+        "target_effect_terms": target_terms,
         "eligible_effect_keys": sorted(eligible_effects),
         "strong_effect_keys": sorted(strong_effects),
         "eligible_evidence_ids": [row.get("evidence_id") for row in eligible],
@@ -850,6 +859,7 @@ def run_qa(
                 question=group["retrieval_question"],
                 max_evidence=max(1, group_max),
                 token_budget=allocate(rerank_token_budget, index),
+                query_constraints=parsed.get("query_constraints"),
             )
             stats = {
                 **stats,

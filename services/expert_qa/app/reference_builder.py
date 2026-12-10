@@ -210,6 +210,9 @@ def build_references(evidence, edges):
                 *duplicate.get("intent_groups", []),
                 *item_intents
             ]))
+            assessment = item.get("evidence_assessment")
+            if assessment and assessment not in duplicate.setdefault("evidence_assessments", []):
+                duplicate["evidence_assessments"].append(assessment)
             continue
 
         reference["evidence"].append({
@@ -237,6 +240,9 @@ def build_references(evidence, edges):
             "target": edge.get("tail_name"),
             "target_type": edge.get("tail_type"),
             "intent_groups": item_intents,
+            "evidence_assessment": item.get("evidence_assessment"),
+            "evidence_assessments": ([item.get("evidence_assessment")]
+                                     if item.get("evidence_assessment") else []),
             "relations": [relation_record]
         })
 

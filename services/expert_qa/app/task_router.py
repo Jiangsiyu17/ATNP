@@ -4,6 +4,7 @@ import re
 
 from app.budget import BudgetError
 from app.provider_errors import NonRetryableModelError
+from app.request_queue import RequestCancelled
 from app.question_parser import INTENT_CONFIG
 
 
@@ -52,7 +53,7 @@ def route_question(question, context_compound, judge):
         result['reason'] = str(result.get('reason', ''))[:400]
         result['status'] = 'ok'
         return result
-    except (BudgetError, NonRetryableModelError):
+    except (BudgetError, NonRetryableModelError, RequestCancelled):
         raise
     except Exception as exc:
         return {'status': 'fallback', 'domain': 'uncertain', 'task': 'scientific',
@@ -65,9 +66,27 @@ def apply_routing(parsed, route):
     result['task_routing'] = route
     if route['status'] != 'ok' or not route['intents']:
         return result
-    groups = [{'intent': intent, 'relations': list(INTENT_CONFIG[intent]['relations']),
-               'keywords': list(INTENT_CONFIG[intent]['keywords'])} for intent in route['intents']]
-    result.update(intent=route['intents'][0], intents=route['intents'], intent_queries=groups,
+    rule_intents = list(parsed.get('intents') or [])
+    intents = [intent for intent in route['intents'] if intent in rule_intents]
+    if not intents:
+        intents = rule_intents
+    route['rejected_unrequested_intents'] = [
+        intent for intent in route['intents'] if intent not in intents
+    ]
+    constraint_keywords = [
+        *parsed.get('query_constraints', {}).get('target_effect_keys', []),
+        *parsed.get('query_constraints', {}).get('target_effect_terms', []),
+        *(term for disease in parsed.get('query_constraints', {}).get('diseases', [])
+          for term in disease.get('terms', [])),
+    ]
+    groups = [{
+        'intent': intent,
+        'relations': list(INTENT_CONFIG[intent]['relations']),
+        'keywords': list(dict.fromkeys([
+            *INTENT_CONFIG[intent]['keywords'], *constraint_keywords
+        ])),
+    } for intent in intents]
+    result.update(intent=intents[0], intents=intents, intent_queries=groups,
                   relations=list(dict.fromkeys(r for g in groups for r in g['relations'])),
                   keywords=list(dict.fromkeys(k for g in groups for k in g['keywords'])))
     return result

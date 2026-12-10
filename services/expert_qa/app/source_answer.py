@@ -9,6 +9,10 @@ PARENTHETICAL_BINOMIAL = re.compile(
 STANDALONE_BINOMIAL = re.compile(
     r"^([A-Z][A-Za-z.-]+\s+[a-z][A-Za-z.-]+)$"
 )
+BOTANICAL_WITH_AUTHOR = re.compile(
+    r"^([A-Z][A-Za-z.-]+\s+[a-z][A-Za-z.-]+)"
+    r"(?:\s+(?:[A-Z][A-Za-z.-]*\.?)(?:\s+[A-Z][A-Za-z.-]*\.?)*)$"
+)
 
 
 def _source_key(value):
@@ -31,6 +35,9 @@ def _source_aliases(name):
         if outer:
             aliases.add(_source_key(outer))
         aliases.add(_source_key(match.group(1)))
+    authored = BOTANICAL_WITH_AUTHOR.match(str(name or "").strip())
+    if authored:
+        aliases.add(_source_key(authored.group(1)))
     return {alias for alias in aliases if alias}
 
 
@@ -75,7 +82,10 @@ def _merge_sources(records):
         # scientific names; otherwise preserve the original first label.
         combined = [name for name in group["names"] if PARENTHETICAL_BINOMIAL.search(name)]
         scientific = [name for name in group["names"] if STANDALONE_BINOMIAL.match(name)]
+        authored = [name for name in group["names"] if BOTANICAL_WITH_AUTHOR.match(name)]
         chosen = (combined or scientific or group["names"])[0]
+        if not combined and not scientific and authored:
+            chosen = BOTANICAL_WITH_AUTHOR.match(authored[0]).group(1)
         group["display_name"] = _format_source_name(chosen)
     return groups
 
@@ -99,24 +109,37 @@ def build_source_answer(references, language):
                 if relation.get('relation') not in {'isolated_from', 'extracted_from', 'derived_from'}:
                     continue
                 plant = relation.get('plant_entity') or {}
-                name = str(plant.get('canonical_name') or relation.get('target') or '').strip()
+                names = [str(value).strip() for value in (
+                    plant.get('canonical_name'), plant.get('scientific_name'),
+                    relation.get('target'), *(plant.get('raw_names') or []),
+                ) if str(value or '').strip()]
                 # Require the label in actual text/title; the KG label alone is not proof.
                 text = str(reference.get('title') or '') + ' ' + str(evidence.get('sentence') or '')
-                if not name or name.casefold() not in text.casefold():
+                matched_names = [name for name in names if name.casefold() in text.casefold()]
+                if not matched_names:
                     continue
+                name = next((candidate for candidate in names
+                             if STANDALONE_BINOMIAL.match(candidate)
+                             and candidate in matched_names), matched_names[0])
                 if re.search(r'[\n\r\[\]<>]', name):
                     continue
-                sources.setdefault(name, set()).add(reference['id'])
+                key = _source_key(plant.get('canonical_name') or name)
+                record = sources.setdefault(key, {
+                    'name': name,
+                    'ids': set(),
+                    'aliases': set().union(*(_source_aliases(value) for value in names)),
+                })
+                if (not STANDALONE_BINOMIAL.match(record['name'])
+                        and STANDALONE_BINOMIAL.match(name)):
+                    record['name'] = name
+                record['ids'].add(reference['id'])
     if not sources:
         return None
     if language == 'zh':
         lines = ['### 植物来源']
     else:
         lines = ['### Plant source']
-    records = [
-        {"name": name, "ids": ids, "aliases": _source_aliases(name)}
-        for name, ids in sources.items()
-    ]
+    records = list(sources.values())
     for source in _merge_sources(records):
         name, ids = source["display_name"], source["ids"]
         citations = ''.join(f'[{identifier}]' for identifier in sorted(ids))

@@ -105,7 +105,8 @@ _FORMULATION = re.compile(
 )
 _DERIVATIVE = re.compile(
     r"\b(?:derivatives?|analog(?:ue)?s?|metabolites?|precursors?|"
-    r"semi[- ]synthetic\s+(?:compound|product)s?)\s+(?:of\s+)?\b|"
+    r"glycosides?|molecular\s+probes?|semi[- ]synthetic\s+"
+    r"(?:compound|product)s?)\s+(?:of\s+)?\b|"
     r"\b[a-z0-9-]+[- ]derived\s+(?:compound|product|analog)s?\b",
     re.IGNORECASE,
 )
@@ -154,10 +155,12 @@ _EXPLICIT_EFFECTS = (
         r"\banti[- ]?diabet(?:ic|es)|hypoglyc(?:a?emic|aemia)|"
         r"insulin[- ]sensiti(?:s|z)(?:ing|er)|glucose[- ]lowering\b|"
         r"\u6297\u7cd6\u5c3f\u75c5|\u964d\u7cd6", re.I)),
-    ("neuroprotective", re.compile(r"\bneuroprotect(?:ive|ion)\b", re.I)),
+    ("neuroprotective", re.compile(
+        r"\bneuroprotect(?:ive|ion)\b|\u795e\u7ecf\u4fdd\u62a4", re.I)),
     ("cardioprotective", re.compile(r"\bcardioprotect(?:ive|ion)\b", re.I)),
     ("immunomodulatory", re.compile(r"\bimmunomodulat(?:ory|ion|es?|ed)\b", re.I)),
-    ("antifibrotic", re.compile(r"\banti[- ]?fibrotic|antifibrosis\b", re.I)),
+    ("antifibrotic", re.compile(
+        r"\banti[- ]?fibrotic|antifibrosis\b|\u6297\u7ea4\u7ef4\u5316", re.I)),
 )
 
 _ACTIVE_AGAINST = re.compile(
@@ -240,7 +243,7 @@ def normalize_effect_keys(sentence):
     return keys
 
 
-def classify_pharmacological_question(question):
+def classify_pharmacological_question(question, constraints=None):
     """Classify a pharmacological question without an LLM."""
 
     text = str(question or "")
@@ -258,9 +261,22 @@ def classify_pharmacological_question(question):
     for key, pattern in contextual_targets:
         if re.search(pattern, text, re.IGNORECASE) and key not in targets:
             targets.append(key)
+    raw_target_terms = []
+    if not targets:
+        for match in re.finditer(
+                r"(?:具有|有|的|哪些|什么)([\u3400-\u9fff]{2,10})(?:作用|活性|机制)",
+                text):
+            term = match.group(1).strip()
+            term = re.sub(r"^(?:哪些|什么|主要|相关|具体)", "", term)
+            if term and term not in {"药理", "功能", "生物", "治疗", "临床", "分子"}:
+                raw_target_terms.append(term)
+    disease_constraints = list((constraints or {}).get("diseases") or [])
     return {
-        "mode": "targeted" if targets else "open",
+        "mode": "targeted" if targets or raw_target_terms else "open",
         "target_effect_keys": targets,
+        "target_effect_terms": list(dict.fromkeys(raw_target_terms)),
+        "disease_constraints": disease_constraints,
+        "clinical_efficacy": bool((constraints or {}).get("clinical_efficacy")),
     }
 
 
@@ -276,6 +292,27 @@ def _result(eligible, role, polarity, scope, keys, strength, reason):
     }
 
 
+def _study_stage(text, role):
+    if role == "review":
+        return "review"
+    if role == "clinical_use":
+        return "clinical"
+    if re.search(r"\b(?:randomi[sz]ed|clinical trial|patients?|participants?|"
+                 r"human subjects?|phase\s+[iIvV]+)\b", text, re.I):
+        return "clinical"
+    if re.search(r"\b(?:in silico|molecular docking|network pharmacology|predicted?)\b", text, re.I):
+        return "computational"
+    if re.search(r"\b(?:mice|mouse|rats?|xenografts?|animal model|in vivo)\b", text, re.I):
+        return "animal"
+    if re.search(r"\b(?:in vitro|cells?|cell line|culture[sd]?)\b", text, re.I):
+        return "in_vitro"
+    return "unspecified"
+
+
+def _with_stage(result, sentence):
+    return {**result, "study_stage": _study_stage(sentence, result["evidence_role"])}
+
+
 def assess_pharmacological_evidence(item, edge=None):
     """Classify one candidate without using a model or trusting its title/KG edge."""
 
@@ -285,8 +322,11 @@ def assess_pharmacological_evidence(item, edge=None):
     attribution = item.get("compound_attribution") or {}
     attribution_mode = attribution.get("mode")
 
+    def assessed(*args):
+        return _with_stage(_result(*args), sentence)
+
     if not sentence:
-        return _result(False, "ambiguous", "unknown", "unknown", [], "none", "missing_evidence_sentence")
+        return assessed(False, "ambiguous", "unknown", "unknown", [], "none", "missing_evidence_sentence")
     if attribution and not attribution.get("accepted", False):
         mode = attribution_mode or "compound_attribution_rejected"
         role = "derivative" if mode == "derivative_only" else "ambiguous"
@@ -295,26 +335,26 @@ def assess_pharmacological_evidence(item, edge=None):
             "extract_or_mixture_only": "mixture",
             "resistance_context_only": "resistance_background",
         }.get(mode, "other_or_unverified_compound")
-        return _result(False, role, "unknown", scope, [], "none", mode)
+        return assessed(False, role, "unknown", scope, [], "none", mode)
     if attribution_mode == "paper_title":
-        return _result(False, "ambiguous", "unknown", "title_only", [], "none", "compound_not_in_evidence_sentence")
+        return assessed(False, "ambiguous", "unknown", "title_only", [], "none", "compound_not_in_evidence_sentence")
 
     keys = normalize_effect_keys(sentence)
     if _NON_RESULT.search(sentence):
-        return _result(False, "study_design", "unknown", "parent_compound", keys, "none", "non_result_evidence")
+        return assessed(False, "study_design", "unknown", "parent_compound", keys, "none", "non_result_evidence")
     if _NEGATIVE.search(sentence):
-        return _result(False, "negative_result", "negative", "parent_compound", keys, "none", "negative_or_no_effect")
+        return assessed(False, "negative_result", "negative", "parent_compound", keys, "none", "negative_or_no_effect")
     if _DERIVATIVE.search(sentence):
-        return _result(False, "derivative", "unknown", "derivative", keys, "none", "derivative_specific_result")
+        return assessed(False, "derivative", "unknown", "derivative", keys, "none", "derivative_specific_result")
     if _FORMULATION.search(sentence):
-        return _result(False, "formulation", "unknown", "formulation", keys, "none", "formulation_specific_result")
+        return assessed(False, "formulation", "unknown", "formulation", keys, "none", "formulation_specific_result")
     if _COMBINATION.search(sentence):
         role = "clinical_use" if _CLINICAL_USE.search(sentence) else "combination_result"
-        return _result(False, role, "positive" if keys else "unknown", "combination_therapy", keys, "none", "qualified_combination_not_supported_by_answer_context")
+        return assessed(False, role, "positive" if keys else "unknown", "combination_therapy", keys, "none", "qualified_combination_not_supported_by_answer_context")
     if attribution_mode == "resistance_context_only":
-        return _result(False, "resistance_context", "unknown", "resistance_background", keys, "none", "resistance_context_only")
+        return assessed(False, "resistance_context", "unknown", "resistance_background", keys, "none", "resistance_context_only")
     if _RESISTANCE_BACKGROUND.search(sentence) and not keys:
-        return _result(False, "resistance_context", "unknown", "resistance_background", [], "none", "resistance_context_without_effect")
+        return assessed(False, "resistance_context", "unknown", "resistance_background", [], "none", "resistance_context_without_effect")
 
     review = bool(_REVIEW.search(f"{title} {sentence}"))
     clinical = bool(_CLINICAL_USE.search(sentence))
@@ -323,25 +363,25 @@ def assess_pharmacological_evidence(item, edge=None):
     design = bool(_STUDY_DESIGN.search(sentence))
 
     if design and not observed:
-        return _result(False, "study_design", "unknown", "parent_compound", keys, "none", "study_design_without_result")
+        return assessed(False, "study_design", "unknown", "parent_compound", keys, "none", "study_design_without_result")
     if _UNCERTAIN.search(sentence) and not (observed or established or clinical):
-        return _result(False, "ambiguous", "uncertain", "parent_compound", keys, "none", "uncertain_or_potential_effect")
+        return assessed(False, "ambiguous", "uncertain", "parent_compound", keys, "none", "uncertain_or_potential_effect")
     if len(keys) > 1 and _BROAD_REVIEW_SUMMARY.search(sentence):
-        return _result(True, "review", "positive", "parent_compound", keys, "supporting", "broad_literature_summary")
+        return assessed(True, "review", "positive", "parent_compound", keys, "supporting", "broad_literature_summary")
     if len(keys) > 1 and _BROAD_BACKGROUND_SUMMARY.search(sentence):
-        return _result(True, "established_activity", "positive", "parent_compound", keys, "moderate", "broad_established_activity_summary")
+        return assessed(True, "established_activity", "positive", "parent_compound", keys, "moderate", "broad_established_activity_summary")
     if review and (keys or _ACTIVITY_ASSERTION.search(sentence)):
-        return _result(True, "review", "positive", "parent_compound", keys, "supporting", "review_summary_with_explicit_activities")
+        return assessed(True, "review", "positive", "parent_compound", keys, "supporting", "review_summary_with_explicit_activities")
     if clinical:
-        return _result(True, "clinical_use", "positive", "parent_compound", keys, "moderate", "established_clinical_use")
+        return assessed(True, "clinical_use", "positive", "parent_compound", keys, "moderate", "established_clinical_use")
     if established:
-        return _result(True, "established_activity", "positive", "parent_compound", keys, "moderate", "explicit_established_activity")
+        return assessed(True, "established_activity", "positive", "parent_compound", keys, "moderate", "explicit_established_activity")
     if observed and (keys or not design):
-        return _result(True, "experimental_result", "positive", "parent_compound", keys, "strong", "positive_experimental_result")
+        return assessed(True, "experimental_result", "positive", "parent_compound", keys, "strong", "positive_experimental_result")
     if design:
-        return _result(False, "study_design", "unknown", "parent_compound", keys, "none", "study_design_without_result")
+        return assessed(False, "study_design", "unknown", "parent_compound", keys, "none", "study_design_without_result")
     if keys:
         # A bare activity label can be useful for retrieval diagnostics, but it
         # is not enough to enter answer generation without an assertion.
-        return _result(False, "ambiguous", "unknown", "parent_compound", keys, "none", "activity_label_without_supported_assertion")
-    return _result(False, "ambiguous", "unknown", "parent_compound", [], "none", "unsupported_or_ambiguous_claim")
+        return assessed(False, "ambiguous", "unknown", "parent_compound", keys, "none", "activity_label_without_supported_assertion")
+    return assessed(False, "ambiguous", "unknown", "parent_compound", [], "none", "unsupported_or_ambiguous_claim")
