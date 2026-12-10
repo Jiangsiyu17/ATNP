@@ -6,6 +6,8 @@ from functools import lru_cache
 
 import duckdb
 
+from app.budget import BudgetError
+from app.provider_errors import NonRetryableModelError
 from app.entity_resolver import normalize_entity_term
 from app.kg_retriever import DB_PATH
 from app.runtime_paths import DATA_DIR
@@ -13,6 +15,59 @@ from app.runtime_paths import DATA_DIR
 HIERARCHY_PATH = DATA_DIR / 'condition_hierarchy.json'
 EQUIVALENCES_PATH = DATA_DIR / 'condition_equivalences.json'
 ALLOWED_TYPES = ('Cancer', 'Disease', 'Biological_Function')
+
+
+@lru_cache(maxsize=1)
+def _equivalence_groups():
+    if not EQUIVALENCES_PATH.is_file():
+        return []
+    return json.loads(EQUIVALENCES_PATH.read_text(encoding='utf-8')).get('groups', [])
+
+
+def match_condition_in_question(question):
+    """Return one explicit curated disease constraint, without broadening it."""
+
+    text = normalize_entity_term(question)
+    matches = []
+    for group in _equivalence_groups():
+        names = [name for name in group.get('names', []) if name]
+        def present(name):
+            normalized = normalize_entity_term(name)
+            if normalized.isascii():
+                return bool(re.search(r'(?<![a-z0-9])' + re.escape(normalized)
+                                      + r'(?![a-z0-9])', text))
+            return normalized in text
+        hit = next((name for name in sorted(names, key=len, reverse=True)
+                    if present(name)), None)
+        if hit:
+            matches.append({
+                'mention': hit,
+                'canonical_name': group.get('canonical_name') or hit,
+                'terms': list(dict.fromkeys(names)),
+                'types': list(group.get('types') or []),
+                'provenance': group.get('provenance'),
+            })
+    if not matches:
+        # Reuse the established deterministic discovery vocabulary. Importing
+        # lazily avoids a module cycle while keeping one maintained term list.
+        from app.compound_discovery import CONDITIONS, _matches
+        non_disease_labels = {'抗肿瘤', '抗炎', '抗氧化', '抗菌', '抗病毒'}
+        for label, aliases in CONDITIONS:
+            if label in non_disease_labels:
+                continue
+            hit = next((name for name in sorted(aliases, key=len, reverse=True)
+                        if _matches(question, name)), None)
+            if hit:
+                matches.append({
+                    'mention': hit,
+                    'canonical_name': label,
+                    'terms': list(dict.fromkeys(aliases)),
+                    'types': ['Cancer'] if ('癌' in label or label in {'白血病', '黑色素瘤'})
+                             else ['Disease'],
+                    'provenance': 'existing deterministic condition vocabulary',
+                })
+    unique = {normalize_entity_term(row['canonical_name']): row for row in matches}
+    return list(unique.values())
 
 
 @lru_cache(maxsize=2)
@@ -66,6 +121,8 @@ def extract_condition(question, judge):
             raise ValueError('Invalid condition extraction')
         return {**data, 'mention': mention.strip(), 'english_terms': [t.strip() for t in terms],
                 'extraction_status': 'model'}
+    except (BudgetError, NonRetryableModelError):
+        raise
     except Exception as exc:
         return {'extraction_status': 'error', 'error_type': type(exc).__name__}
 

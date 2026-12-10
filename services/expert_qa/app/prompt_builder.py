@@ -115,7 +115,7 @@ Rules:
 28. Do not add an uncited concluding sentence that repeats cited claims. Either cite the conclusion independently or omit it.
 29. In the plant-source section, state each normalized botanical source concisely and use no more than three representative references for one source fact.
 30. Preserve botanical names exactly as supplied, including author abbreviations and cultivar names. Do NOT translate a Latin botanical name into a Chinese plant name unless that Chinese name is explicitly provided in the evidence. Use the Latin name directly inside a Chinese sentence. This also applies to summaries: do not add inferred Chinese synonyms. Preserve uncertainty and do not add an unsupported "main source" ranking.
-30. In the pharmacological-effect section, report at most six of the strongest distinct effects supported by the supplied evidence. Use one bullet for one effect; do not combine unrelated effects into a single claim.
+30. In the pharmacological-effect section, report only the distinct effects represented by the bounded supplied evidence. Use one bullet for one effect; do not combine unrelated effects into a single claim.
 31. Every pharmacological-effect bullet must carry its own one-to-three independently supporting references. Never place one shared citation block after a list of effects.
 32. Preserve the evidence level in each effect claim: explicitly say review-level report, computational prediction, cell experiment, animal experiment, or clinical finding when the supplied context identifies it.
 33. Prefer direct free-compound experiments over reviews, vague background statements, formulations, complexes, conjugates, and analogues. If only indirect evidence is available, label it instead of strengthening it.
@@ -125,6 +125,9 @@ Rules:
 37. Put each claim in exactly one best-matching requested section. The compound-identity section is only for definition, class, form, precursor/prodrug, or identity distinctions; move effects, outcomes, and mechanisms to their corresponding sections. Do not repeat the same claim in multiple sections.
 38. The plant-source section describes botanical origins and plant parts, not pharmacological properties. A paper or evidence sentence may describe both source and effects; put each separate claim in its matching section rather than assigning every claim to all of that paper's intent groups.
 39. Write one independently verifiable factual assertion per bullet or sentence. Do not join a supported observation and a broader interpretation with commas, semicolons, "therefore", or similar wording. This rule also applies to introductions and summaries.
+40. A result for a combination regimen must remain attributed to that regimen. Do not restate it as efficacy of one parent compound alone, and do not transfer a derivative, analogue, salt, extract, carrier, or formulated preparation result to the free parent compound.
+41. Reviews, proposed applications, docking or computational predictions, disease-background discussion, and statements of research purpose are not clinical efficacy evidence. Preserve those evidence levels and never present them as established treatment outcomes.
+42. Preserve technical terms, disease stages, intervention names, and formulation qualifiers as supplied. Do not invent a translation, expansion, or normalized label when the retrieved evidence does not establish it; retain the original term when necessary.
 """
     )
 
@@ -245,6 +248,18 @@ Rules:
                     lines.append(
                         "Evidence intent groups: "
                         + ", ".join(item["intent_groups"])
+                    )
+                assessment = item.get("evidence_assessment") or {}
+                if assessment:
+                    lines.append(
+                        "Evidence qualification: role={role}; strength={strength}; "
+                        "study_stage={stage}; polarity={polarity}; scope={scope}.".format(
+                            role=assessment.get("evidence_role", "unspecified"),
+                            strength=assessment.get("strength", "unspecified"),
+                            stage=assessment.get("study_stage", "unspecified"),
+                            polarity=assessment.get("polarity", "unknown"),
+                            scope=assessment.get("attribution_scope", "unknown"),
+                        )
                     )
 
                 relations = item.get("relations") or [{

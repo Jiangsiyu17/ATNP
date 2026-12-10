@@ -1,7 +1,8 @@
+from pathlib import Path as _ATNP_Path
 import sys
 import os
 
-BASE_DIR = "/data2/jiangsiyu/ATNP_Database"
+BASE_DIR = str(_ATNP_Path(__file__).resolve().parents[3])
 sys.path.append(BASE_DIR)
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "ATNP.settings")
@@ -36,9 +37,9 @@ def plot_2_spectrum_from_file(file1, file2, loss=False):
 
 import base64
 
-img_base64 = plot_2_spectrum_from_file("/data2/jiangsiyu/ATNP_Database/web/utils/text_result/specA.mgf", "/data2/jiangsiyu/ATNP_Database/web/utils/text_result/specB.mgf")
+img_base64 = plot_2_spectrum_from_file(str(_ATNP_Path(__file__).resolve().parents[3] / 'web/utils/text_result/specA.mgf'), str(_ATNP_Path(__file__).resolve().parents[3] / 'web/utils/text_result/specB.mgf'))
 
-with open("/data2/jiangsiyu/ATNP_Database/web/utils/text_result/mirror_plot.png", "wb") as f:
+with open(str(_ATNP_Path(__file__).resolve().parents[3] / 'web/utils/text_result/mirror_plot.png'), "wb") as f:
     f.write(base64.b64decode(img_base64))
 
 print("完成！mirror_plot.png 已生成。")

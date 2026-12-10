@@ -30,7 +30,7 @@ ALLOWED_HOSTS = [
     host.strip()
     for host in os.environ.get(
         "DJANGO_ALLOWED_HOSTS",
-        "0.0.0.0,localhost,127.0.0.1,192.168.10.99",
+        "0.0.0.0,localhost,127.0.0.1",
     ).split(",")
     if host.strip()
 ]
@@ -88,7 +88,7 @@ DATABASES = {
         'NAME': os.environ.get('DB_NAME', 'mgf_library'),
         'USER': os.environ['DB_USER'],
         'PASSWORD': os.environ['DB_PASSWORD'],
-        'HOST': os.environ.get('DB_HOST', '192.168.10.99'),
+        'HOST': os.environ.get('DB_HOST', '127.0.0.1'),
         'PORT': os.environ.get('DB_PORT', '3306'),
     }
 }

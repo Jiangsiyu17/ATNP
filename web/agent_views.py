@@ -17,7 +17,16 @@ def expert_qa(request):
 
 
 def _upstream_error(exc):
-    return JsonResponse({"detail": f"问答服务暂时不可用：{exc}"}, status=503)
+    return JsonResponse({
+        "detail": {
+            "code": "expert_qa_service_unavailable",
+            "message": (
+                "The Expert Q&A service is temporarily unavailable. "
+                "Please try again later."
+            ),
+            "retryable": False,
+        }
+    }, status=503)
 
 
 def agent_health(request):

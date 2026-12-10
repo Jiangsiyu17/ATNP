@@ -1,7 +1,11 @@
+import ast
 import json
 import re
 import hashlib
 from collections import Counter
+from app.budget import BudgetError
+from app.provider_errors import NonRetryableModelError
+from app.request_queue import RequestCancelled
 from app.prompt_builder import INTENT_SECTION_LABELS
 
 from app.citation_validator import (
@@ -309,7 +313,7 @@ Claims and cited evidence:
 """
 
 
-def _parse_judge_response(response_text):
+def _parse_judge_response_with_metadata(response_text):
     text = str(response_text or "").strip()
 
     if text.startswith("```"):
@@ -322,12 +326,57 @@ def _parse_judge_response(response_text):
     if start == -1 or end == -1 or end < start:
         raise ValueError("claim judge did not return a JSON object")
 
-    data = json.loads(text[start:end + 1])
+    payload = text[start:end + 1]
+    recovered = False
+    try:
+        data = json.loads(payload)
+    except json.JSONDecodeError:
+        # Recovery is intentionally limited to common serialization defects;
+        # it never guesses scientific verdicts or evidence identifiers.
+        repaired = re.sub(r",\s*([}\]])", r"\1", payload)
+        try:
+            data = json.loads(repaired)
+            recovered = True
+        except json.JSONDecodeError:
+            data = ast.literal_eval(payload)
+            recovered = True
+    if not isinstance(data, dict):
+        raise ValueError("claim judge response must be an object")
     rows = data.get("claims")
 
     if not isinstance(rows, list):
         raise ValueError("claim judge JSON must contain a claims list")
 
+    return rows, recovered
+
+
+def _parse_judge_response(response_text):
+    rows, _recovered = _parse_judge_response_with_metadata(response_text)
+    return rows
+
+
+def _validate_judge_rows(rows, claims):
+    expected = {claim["claim_id"]: set(claim["citations"]) for claim in claims}
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("claim verdict must be an object")
+        claim_id = row.get("claim_id")
+        if claim_id not in expected or claim_id in seen:
+            raise ValueError("unknown or duplicate claim ID")
+        seen.add(claim_id)
+        if row.get("verdict") not in VALID_VERDICTS:
+            raise ValueError("invalid claim verdict")
+        for field in ("supporting_reference_ids", "unsupported_reference_ids"):
+            values = row.get(field)
+            if (not isinstance(values, list)
+                    or any(not isinstance(value, str) or value not in expected[claim_id]
+                           for value in values)):
+                raise ValueError("invalid claim evidence IDs")
+        if not isinstance(row.get("reason"), str):
+            raise ValueError("invalid claim reason")
+    if seen != set(expected):
+        raise ValueError("claim judge omitted claim IDs")
     return rows
 
 
@@ -476,6 +525,9 @@ def validate_answer_claims(
 
     raw_judge_response = None
     judge_error = None
+    judge_attempts = 0
+    format_retry_count = 0
+    format_recovered = False
 
     if judgeable_claims:
         prompt = build_claim_validation_prompt(
@@ -485,10 +537,29 @@ def validate_answer_claims(
         )
 
         try:
+            judge_attempts = 1
             raw_judge_response = judge(prompt)
-            judge_rows = _parse_judge_response(
-                raw_judge_response
-            )
+            try:
+                judge_rows, recovered = _parse_judge_response_with_metadata(
+                    raw_judge_response
+                )
+                _validate_judge_rows(judge_rows, judgeable_claims)
+                format_recovered = recovered
+            except (ValueError, SyntaxError, json.JSONDecodeError):
+                format_retry_count = 1
+                judge_attempts = 2
+                retry_prompt = (
+                    prompt
+                    + "\nFORMAT CORRECTION: The prior response was invalid. Return exactly one "
+                      "JSON object matching the schema. Include every supplied claim_id exactly "
+                      "once; use only that claim's cited reference IDs and valid verdict enums."
+                )
+                raw_judge_response = judge(retry_prompt)
+                judge_rows, recovered = _parse_judge_response_with_metadata(
+                    raw_judge_response
+                )
+                _validate_judge_rows(judge_rows, judgeable_claims)
+                format_recovered = recovered
             judge_map = {
                 str(row.get("claim_id")): row
                 for row in judge_rows
@@ -567,8 +638,10 @@ def validate_answer_claims(
                     "reason": reason
                 }
 
+        except (BudgetError, NonRetryableModelError, RequestCancelled):
+            raise
         except Exception as exc:
-            judge_error = f"{type(exc).__name__}: {exc}"
+            judge_error = type(exc).__name__
 
             for claim in judgeable_claims:
                 results_by_id[claim["claim_id"]] = {
@@ -624,7 +697,10 @@ def validate_answer_claims(
         "reused_claims": reused_claim_count,
         "judged_claims": len(judgeable_claims),
         "judge_error": judge_error,
-        "raw_judge_response": raw_judge_response
+        "raw_judge_response": raw_judge_response,
+        "judge_attempts": judge_attempts,
+        "format_retry_count": format_retry_count,
+        "format_recovered": format_recovered,
     }
 
 

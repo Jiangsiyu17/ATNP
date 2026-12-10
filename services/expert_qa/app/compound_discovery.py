@@ -11,6 +11,8 @@ from itertools import zip_longest
 
 import duckdb
 
+from app.budget import BudgetError
+from app.provider_errors import NonRetryableModelError
 from app.kg_retriever import DB_PATH
 from app.entity_resolver import resolve_compound_name, resolve_compound_in_text
 from app.condition_resolver import extract_condition, resolve_condition, rule_mention
@@ -307,6 +309,8 @@ def verify_activity(question, rows, judge, diagnostics=None):
         if not isinstance(ids, list) or any(not isinstance(i, str) or i not in allowed for i in ids):
             raise ValueError('Invalid discovery evidence IDs')
         return {id_map[i] for i in ids}, 'completed'
+    except (BudgetError, NonRetryableModelError):
+        raise
     except Exception as exc:
         if diagnostics is not None:
             diagnostics['error_type'] = type(exc).__name__

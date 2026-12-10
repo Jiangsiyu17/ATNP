@@ -42,3 +42,6 @@ services/expert_qa/logs/
 !services/expert_qa/requirements.txt
 !services/expert_qa/requirements-dev.txt
 !services/expert_qa/requirements-reranker.txt
+
+.venv/
+crawler.tar.gz

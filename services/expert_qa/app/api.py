@@ -26,8 +26,24 @@ from pydantic import (
 )
 from starlette.concurrency import run_in_threadpool
 
+from app.budget import BudgetError
+from app.budget_errors import public_budget_error, public_budget_sse_error
 from app.kg_retriever import DB_PATH
-from app.model_client import VLLM_MODEL, check_model_server
+from app.model_client import (
+    LLM_HEALTHCHECK_MODE,
+    LLM_MAX_CONCURRENCY,
+    LLM_MODEL,
+    LLM_MODEL_DISCOVERY,
+    ModelResponseError,
+    check_model_server,
+    configured_model_items,
+    is_model_allowed,
+)
+from app.provider_errors import (
+    NonRetryableModelError,
+    public_model_error,
+    public_model_sse_error,
+)
 # 整个文件真正的问题逻辑
 from app.qa_pipeline import run_qa
 from app.question_parser import suggest_compounds
@@ -37,8 +53,6 @@ from app.request_queue import RequestQueue, AdmissionError, RequestCancelled, ca
 LOGGER = logging.getLogger("atnp.api")
 MODEL_BACKEND = os.getenv('ATNP_MODEL_BACKEND', 'legacy')
 MAX_RUNNING = int(os.getenv('ATNP_QUEUE_MAX_RUNNING', '1'))
-if MAX_RUNNING > 1 and MODEL_BACKEND != 'vllm':
-    raise ValueError('Concurrent QA requires the dedicated vLLM backend; legacy generation is serial')
 REQUEST_QUEUE = RequestQueue(
     max_waiting=int(os.getenv('ATNP_QUEUE_MAX_WAITING', '4')),
     wait_timeout=float(os.getenv('ATNP_QUEUE_WAIT_TIMEOUT', '0')),
@@ -243,6 +257,8 @@ def _model_items(model_data):
     items = []
     seen = set()
     for item in (model_data or {}).get("data") or []:
+        if not isinstance(item, dict):
+            continue
         model_id = str(item.get("id") or "").strip()
         if not model_id or model_id in seen:
             continue
@@ -256,18 +272,10 @@ def _model_items(model_data):
 
 
 def _resolve_requested_model(requested_model=None):
-    selected = str(requested_model or VLLM_MODEL).strip()
-    if not requested_model:
-        return selected
-
-    model_data = check_model_server(timeout=3)
-    available_ids = {
-        item["id"] for item in _model_items(model_data)
-    }
-    if selected not in available_ids:
+    selected = str(requested_model or LLM_MODEL).strip()
+    if not is_model_allowed(selected):
         raise ValueError(
-            f"Requested model '{selected}' is not available. "
-            f"Available models: {', '.join(sorted(available_ids)) or 'none'}."
+            f"Requested model '{selected}' is not in the configured allowlist."
         )
     return selected
 
@@ -281,7 +289,7 @@ def _build_qa_call(payload, progress_callback=None, model_name=None):
         question=payload.question,
         compound=payload.compound,
         context_compound=payload.context_compound,
-        model=model_name or payload.model or VLLM_MODEL,
+        model=model_name or payload.model or LLM_MODEL,
         edge_limit=payload.edge_limit,
         evidence_limit=payload.evidence_limit,
         final_evidence_limit=payload.final_evidence_limit,
@@ -301,12 +309,19 @@ def _build_qa_call(payload, progress_callback=None, model_name=None):
 
 
 def _stream_error(exc, request_id):
+    if isinstance(exc, BudgetError):
+        return public_budget_sse_error(exc, request_id)
+    if isinstance(exc, NonRetryableModelError):
+        return public_model_sse_error(exc, request_id)
     if isinstance(exc, requests.Timeout):
         status_code = 504
-        detail = "The local model timed out while generating a response."
+        detail = "The configured model API timed out while generating a response."
+    elif isinstance(exc, ModelResponseError):
+        status_code = 502
+        detail = "The model API returned an incompatible response."
     elif isinstance(exc, requests.RequestException):
         status_code = 503
-        detail = "The local model service is unavailable."
+        detail = "The configured model API is unavailable."
     elif isinstance(exc, ValueError):
         status_code = 422
         detail = str(exc)
@@ -350,7 +365,7 @@ def _public_result(
         "status": result["status"],
         "message": result.get("message"),
         "question": result["question"],
-        "model": result.get("model") or VLLM_MODEL,
+        "model": result.get("model") or LLM_MODEL,
         "compound": result.get("compound"),
         "parsed": result.get("parsed") or {},
         "answer": result.get("answer"),
@@ -395,25 +410,36 @@ async def health():
         _check_database
     )
 
-    try:
-        model_data = await run_in_threadpool(
-            partial(check_model_server, timeout=3)
-        )
+    if LLM_HEALTHCHECK_MODE == "configuration":
         model_status = {
-            "status": "ok",
-            "configured_model": VLLM_MODEL,
-            "response": model_data
+            "status": "configured",
+            "configured_model": LLM_MODEL,
+            "network_check": "disabled"
         }
-    except Exception as exc:
-        model_status = {
-            "status": "unavailable",
-            "configured_model": VLLM_MODEL,
-            "error": f"{type(exc).__name__}: {exc}"
-        }
+    else:
+        try:
+            model_data = await run_in_threadpool(
+                partial(check_model_server, timeout=3)
+            )
+            discovered = _model_items(model_data)
+            model_status = {
+                "status": "ok",
+                "configured_model": LLM_MODEL,
+                "discovered_model_count": len(discovered),
+                "configured_model_available": any(
+                    item["id"] == LLM_MODEL for item in discovered
+                )
+            }
+        except Exception as exc:
+            model_status = {
+                "status": "unavailable",
+                "configured_model": LLM_MODEL,
+                "error_type": type(exc).__name__
+            }
 
     overall_status = (
         "ok"
-        if model_status["status"] == "ok"
+        if model_status["status"] in {"ok", "configured"}
         else "degraded"
     )
 
@@ -422,7 +448,8 @@ async def health():
         "api_version": API_VERSION,
         "admission": {"model_backend": MODEL_BACKEND, "max_running": REQUEST_QUEUE.max_running,
                       "max_waiting": REQUEST_QUEUE.max_waiting,
-                      "queue_timeout_seconds": REQUEST_QUEUE.wait_timeout},
+                      "queue_timeout_seconds": REQUEST_QUEUE.wait_timeout,
+                      "model_client_max_concurrency": LLM_MAX_CONCURRENCY},
         "database": database,
         "retrieval_scope": {"mode": "local_only", "external_search_enabled": False,
                             "sources": ["knowledge_graph", "evidence_text", "local_passage"]},
@@ -435,28 +462,36 @@ async def health():
 @app.get("/api/models")
 @app.get("/expert-qa/api/models")
 async def available_models():
-    try:
-        model_data = await run_in_threadpool(
-            partial(check_model_server, timeout=3)
-        )
-    except requests.RequestException as exc:
-        raise HTTPException(
-            status_code=503,
-            detail="The local model service is unavailable."
-        ) from exc
-
-    items = _model_items(model_data)
-    if not items:
-        raise HTTPException(
-            status_code=503,
-            detail="The model service returned no available models."
-        )
-    available_ids = {item["id"] for item in items}
-    default_model = (
-        VLLM_MODEL if VLLM_MODEL in available_ids else items[0]["id"]
-    )
+    configured = configured_model_items()
+    items = configured
+    if LLM_MODEL_DISCOVERY:
+        try:
+            model_data = await run_in_threadpool(
+                partial(check_model_server, timeout=3)
+            )
+        except (requests.RequestException, ModelResponseError) as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="The configured model API is unavailable."
+            ) from exc
+        discovered = {
+            item["id"]: item for item in _model_items(model_data)
+        }
+        items = [
+            discovered[item["id"]]
+            for item in configured
+            if item["id"] in discovered
+        ]
+        if not items:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "None of the configured models are available from "
+                    "the model API."
+                )
+            )
     return {
-        "default_model": default_model,
+        "default_model": LLM_MODEL,
         "items": items
     }
 
@@ -576,10 +611,25 @@ async def chat(payload: ChatRequest, request: Request = None):
         raise HTTPException(exc.status_code, exc.detail) from exc
     except RequestCancelled as exc:
         raise HTTPException(499, '本次任务已取消。') from exc
+    except BudgetError as exc:
+        status_code, detail = public_budget_error(exc)
+        raise HTTPException(status_code=status_code, detail=detail) from exc
+    except NonRetryableModelError as exc:
+        status_code, detail = public_model_error(exc)
+        raise HTTPException(status_code=status_code, detail=detail) from exc
     except requests.Timeout as exc:
-        raise HTTPException(504, 'The local model timed out while generating a response.') from exc
+        raise HTTPException(
+            504,
+            'The configured model API timed out while generating a response.'
+        ) from exc
     except requests.RequestException as exc:
-        raise HTTPException(503, 'The local model service is unavailable.') from exc
+        raise HTTPException(
+            503, 'The configured model API is unavailable.'
+        ) from exc
+    except ModelResponseError as exc:
+        raise HTTPException(
+            502, 'The model API returned an incompatible response.'
+        ) from exc
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     except Exception as exc:
@@ -605,9 +655,19 @@ async def chat_stream(payload: ChatRequest):
     job = _admit(payload, request_id, conversation_id)
     try:
         model_name = await run_in_threadpool(partial(_resolve_requested_model, payload.model))
+    except BudgetError as exc:
+        REQUEST_QUEUE.cancel(job)
+        status_code, detail = public_budget_error(exc)
+        raise HTTPException(status_code=status_code, detail=detail) from exc
+    except NonRetryableModelError as exc:
+        REQUEST_QUEUE.cancel(job)
+        status_code, detail = public_model_error(exc)
+        raise HTTPException(status_code=status_code, detail=detail) from exc
     except requests.RequestException as exc:
         REQUEST_QUEUE.cancel(job)
-        raise HTTPException(503, 'The local model service is unavailable.') from exc
+        raise HTTPException(
+            503, 'The configured model API is unavailable.'
+        ) from exc
     except ValueError as exc:
         REQUEST_QUEUE.cancel(job)
         raise HTTPException(422, str(exc)) from exc
@@ -651,6 +711,10 @@ async def chat_stream(payload: ChatRequest):
                         yield _sse_event('error', {'request_id': request_id, 'status_code': 499, 'detail': '本次任务已取消。'})
                     except AdmissionError as exc:
                         yield _sse_event('error', {'request_id': request_id, 'status_code': exc.status_code, 'detail': exc.detail})
+                    except BudgetError as exc:
+                        yield _sse_event('error', _stream_error(exc, request_id))
+                    except NonRetryableModelError as exc:
+                        yield _sse_event('error', _stream_error(exc, request_id))
                     except Exception as exc:
                         LOGGER.exception('Streaming chat failed for %s', request_id)
                         yield _sse_event('error', _stream_error(exc, request_id))

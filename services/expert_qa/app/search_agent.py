@@ -9,10 +9,12 @@ import time
 
 import duckdb
 
+from app.budget import BudgetError
+from app.provider_errors import NonRetryableModelError
 from app.entity_resolver import DB_PATH, get_unambiguous_compound_terms
 from app.evidence_grounding import filter_evidence_by_compound_attribution
 from app.literature_tools import search_passages, read_passages, INDEX_PATH
-from app.request_queue import check_cancelled
+from app.request_queue import RequestCancelled, check_cancelled
 
 TOOLS = {
     'search_kg': 'Search configured graph relations for the confirmed compound.',
@@ -163,6 +165,8 @@ def run_search_agent(*, question, compound, intent, judge, kg_search,
     leads = {}
     feedback = dict(initial_feedback or {})
     eligible_ids = set(initial_eligible_ids or []) & set(evidence)
+    coverage_sufficient = (bool(feedback.get('sufficient'))
+                           if evaluator else bool(eligible_ids))
     if evidence:
         trace.append({
             'step': 0,
@@ -179,6 +183,7 @@ def run_search_agent(*, question, compound, intent, judge, kg_search,
     stop_reason = 'round_limit'
     started = time.monotonic()
     tool_calls = decision_count = recovery_count = 0
+    controlled_supplement_used = False
     action_feedback = None
     max_decisions = max_rounds + max_recovery_attempts + 1
 
@@ -242,6 +247,8 @@ def run_search_agent(*, question, compound, intent, judge, kg_search,
         decision_count += 1
         try:
             raw = judge(prompt)
+        except (BudgetError, NonRetryableModelError, RequestCancelled):
+            raise
         except Exception as exc:
             if reject_and_recover('controller_error', 'Decision service failed. Return a valid local tool action.',
                                   error_type=type(exc).__name__):
@@ -274,20 +281,57 @@ def run_search_agent(*, question, compound, intent, judge, kg_search,
             tried = {entry.get('tool') for entry in trace if entry.get('tool_executed')}
             remaining = [name for name in ('search_evidence_text', 'search_passages')
                          if name in available_tools and name not in tried]
-            if evaluator and not action['evidence_ids'] and not eligible_ids and remaining and tool_calls < max_rounds:
-                if reject_and_recover('additional_search_required',
-                        'No eligible evidence; try an unused local source: ' + ', '.join(remaining), action=action):
-                    continue
+            if (evaluator and not coverage_sufficient and remaining
+                    and tool_calls < max_rounds and not controlled_supplement_used):
+                gap = feedback.get('coverage_assessment') or feedback
+                keywords = list(dict.fromkeys([
+                    *(gap.get('target_effect_keys') or []),
+                    *(gap.get('target_effect_terms') or []),
+                ]))[:8]
+                if not keywords:
+                    keywords = {
+                        'plant_source': ['isolated', 'derived', 'contains', 'plant source'],
+                        'target_mechanism': ['target', 'protein', 'gene', 'mechanism'],
+                        'pharmacological_effect': ['activity', 'effect', 'experiment', 'result'],
+                        'anticancer_activity': ['anticancer', 'antitumor', 'cancer', 'result'],
+                        'anticancer_mechanism': ['anticancer', 'mechanism', 'pathway', 'target'],
+                        'toxicity': ['toxicity', 'safety', 'adverse', 'dose'],
+                        'pharmacokinetics': ['pharmacokinetics', 'metabolism', 'bioavailability'],
+                    }.get(intent, [])
+                requested_finish = dict(action)
+                action = {'tool': remaining[0], 'keywords': keywords,
+                          'evidence_ids': [],
+                          'reason': 'controlled local supplementation after premature finish'}
+                controlled_supplement_used = True
+                trace.append({
+                    'step': step + 1,
+                    'event': 'controlled_supplement_after_premature_finish',
+                    'requested_action': requested_finish,
+                    'selected_tool': action['tool'],
+                    'keywords': keywords,
+                    'tool_executed': False,
+                })
+            # A premature finish can be converted into one bounded local search.
+            # Only finalize the agent if it is still a finish action afterwards.
+            if action['tool'] == 'finish':
+                if action['evidence_ids'] and not set(action['evidence_ids']).issubset(eligible_ids):
+                    if reject_and_recover('insufficient_after_filter',
+                            'Selected IDs did not pass strict filtering. Search for supporting results or finish with no IDs.',
+                            action=action):
+                        continue
+                    break
+                if evaluator and action['evidence_ids'] and not coverage_sufficient:
+                    if reject_and_recover(
+                            'insufficient_after_filter',
+                            'Eligible evidence still does not meet deterministic coverage requirements. '
+                            'Search for the stated gap or finish with no IDs.', action=action):
+                        continue
+                    break
+                stop_reason = ('sufficient'
+                               if action['evidence_ids'] and coverage_sufficient
+                               else 'insufficient')
+                trace.append({'step': step + 1, **action, 'tool_executed': False})
                 break
-            if action['evidence_ids'] and not set(action['evidence_ids']).issubset(eligible_ids):
-                if reject_and_recover('insufficient_after_filter',
-                        'Selected IDs did not pass strict filtering. Search for supporting results or finish with no IDs.',
-                        action=action):
-                    continue
-                break
-            stop_reason = 'sufficient' if action['evidence_ids'] else 'insufficient'
-            trace.append({'step': step + 1, **action, 'tool_executed': False})
-            break
         if tool_calls >= max_rounds:
             break
         signature = (action['tool'],
@@ -326,14 +370,25 @@ def run_search_agent(*, question, compound, intent, judge, kg_search,
                     evidence.pop(next(iter(evidence)))
             for edge in result['edges']:
                 edges[edge['edge_id']] = edge
+            coverage_assessment = None
             if evaluator:
                 eligible_ids = set()
                 feedback = {'selected_count': 0, 'eligible_evidence_ids': [], 'status': 'pending_evaluation'}
                 selected, stats = evaluator(list(evidence.values()), list(edges.values()))
-                eligible_ids = {row['evidence_id'] for row in selected}
+                compaction = stats.get('evidence_compaction') or {}
+                eligible_ids = set(
+                    compaction.get('eligible_evidence_ids')
+                    or [row['evidence_id'] for row in selected]
+                )
+                coverage_assessment = stats.get('coverage_assessment') or {}
+                coverage_sufficient = bool(coverage_assessment.get('sufficient'))
                 feedback = {key: stats.get(key) for key in (
                     'selected_count', 'intent_filtered_count', 'compound_attribution_rejection_reasons', 'cutoff_reason')}
                 feedback['eligible_evidence_ids'] = sorted(eligible_ids)
+                feedback['strong_evidence_ids'] = sorted(
+                    coverage_assessment.get('strong_evidence_ids') or []
+                )
+                feedback['coverage_assessment'] = coverage_assessment
                 feedback['latest_attribution_rejections'] = reasons
             else:
                 eligible_ids = set(evidence)
@@ -351,6 +406,20 @@ def run_search_agent(*, question, compound, intent, judge, kg_search,
                           'returned_paper_count': len({str(r.get('doi') or r.get('pmid') or r.get('paper_id') or r.get('title')) for r in result['evidence']}),
                           'attribution_accepted_count': len(accepted),
                           'eligible_returned_count': len({r['evidence_id'] for r in result['evidence']} & eligible_ids)})
+            if coverage_assessment and coverage_assessment.get('sufficient'):
+                stop_reason = 'sufficient'
+                trace.append({
+                    'step': step + 1,
+                    'event': 'deterministic_coverage_sufficient',
+                    'tool_executed': False,
+                    'eligible_evidence_ids': sorted(eligible_ids),
+                    'strong_evidence_ids': sorted(
+                        coverage_assessment.get('strong_evidence_ids') or []
+                    ),
+                })
+                break
+        except (BudgetError, NonRetryableModelError, RequestCancelled):
+            raise
         except Exception as exc:
             action_feedback = {'code': 'tool_error',
                                'message': 'The last tool or its evidence filtering failed. Try another local tool or query; '
@@ -370,6 +439,8 @@ def run_search_agent(*, question, compound, intent, judge, kg_search,
             edges.update({r['edge_id']: r for r in result['edges']})
             trace.append({'event': 'baseline_fallback', 'tool': 'search_kg', 'tool_executed': True,
                           'evidence_count': len(accepted)})
+        except (BudgetError, NonRetryableModelError, RequestCancelled):
+            raise
         except Exception as exc:
             trace.append({'event': 'fallback_error', 'tool': 'search_kg', 'tool_executed': True,
                           'error_type': type(exc).__name__})
@@ -384,6 +455,7 @@ def run_search_agent(*, question, compound, intent, judge, kg_search,
             'agent': {'stop_reason': stop_reason, 'stop_message': stop_message, 'trace': trace,
                       'tool_call_count': tool_calls, 'decision_count': decision_count, 'recovery_count': recovery_count,
                       'baseline_fallback_used': fallback_used,
+                      'controlled_supplement_used': controlled_supplement_used,
                       'elapsed_ms': round((time.monotonic() - started) * 1000),
                       'budget': {'max_tool_calls': max_rounds, 'max_decisions': max_decisions,
                                  'max_recovery_attempts': max_recovery_attempts, 'time_seconds': 180},

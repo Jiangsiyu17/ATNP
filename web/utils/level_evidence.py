@@ -1,4 +1,5 @@
 """Lookup exclusive A-D evidence levels for compound/plant pairs."""
+from pathlib import Path as _ATNP_Path
 
 import csv
 import os
@@ -8,7 +9,7 @@ from pathlib import Path
 
 
 DEFAULT_FILE = Path(
-    "/data2/jiangsiyu/ATNP_Database/level_data/all_pairs_with_levels.csv"
+    str(_ATNP_Path(__file__).resolve().parents[2] / 'level_data/all_pairs_with_levels.csv')
 )
 
 

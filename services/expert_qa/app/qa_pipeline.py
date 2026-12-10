@@ -172,7 +172,7 @@ def _intent_retrieval_question(question, intent, requested_intents):
     return cleaned or question
 
 
-def _assess_agent_need(intent, selected, stats, edges=None):
+def _assess_agent_need(intent, selected, stats, edges=None, question=None):
     """Decide whether deterministic retrieval needs adaptive supplementation.
 
     Reranking deliberately fills a minimum context even when rows fall below
@@ -191,29 +191,106 @@ def _assess_agent_need(intent, selected, stats, edges=None):
         )
         if source_id
     }
-    strong = [
+    if intent == "plant_source":
+        strong = [
+            row for row in (selected or [])
+            if row.get("evidence_sentence")
+            and row.get("evidence_assessment", {}).get("eligible")
+            and row.get("evidence_assessment", {}).get("strength") in {"strong", "moderate"}
+        ]
+    else:
+        strong = [
+            row for row in (selected or [])
+            if row.get("evidence_sentence")
+            and float(row.get("rerank_score") or 0.0) >= threshold
+            and is_direct_intent_evidence(
+                intent,
+                row,
+                edge_by_id.get(row.get("edge_id"), {})
+            )
+        ]
+    eligible = [
         row for row in (selected or [])
-        if row.get("evidence_sentence")
-        and float(row.get("rerank_score") or 0.0) >= threshold
-        and is_direct_intent_evidence(
-            intent,
-            row,
-            edge_by_id.get(row.get("edge_id"), {})
+        if (
+            intent != "pharmacological_effect"
+            or row.get("evidence_assessment", {}).get("eligible")
         )
     ]
-    sufficient = len(strong) >= required
+    compaction = stats.get("evidence_compaction") or {}
+    question_mode = compaction.get("question_mode")
+    target_keys = set(compaction.get("target_effect_keys") or [])
+    target_terms = list(compaction.get("target_effect_terms") or [])
+
+    if intent == "pharmacological_effect":
+        eligible_effects = {
+            key
+            for row in eligible
+            for key in row.get("evidence_assessment", {}).get("effect_keys", [])
+        }
+        strong_effects = {
+            key
+            for row in strong
+            for key in row.get("evidence_assessment", {}).get("effect_keys", [])
+        }
+        if question_mode == "targeted" and target_keys:
+            target_eligible = [
+                row for row in eligible
+                if target_keys.intersection(
+                    row.get("evidence_assessment", {}).get("effect_keys", [])
+                )
+            ]
+            target_strong = [
+                row for row in strong
+                if target_keys.intersection(
+                    row.get("evidence_assessment", {}).get("effect_keys", [])
+                )
+            ]
+            target_reliable = [
+                row for row in target_eligible
+                if row.get("evidence_assessment", {}).get("strength")
+                in {"strong", "moderate"}
+            ]
+            sufficient = bool(target_strong) or bool(target_reliable)
+        elif question_mode == "targeted" and target_terms:
+            target_reliable = [
+                row for row in eligible
+                if row.get("evidence_assessment", {}).get("strength")
+                in {"strong", "moderate"}
+            ]
+            sufficient = bool(target_reliable)
+        else:
+            sufficient = (
+                len(strong_effects) >= 2
+                or (bool(strong) and len(eligible_effects) >= 2)
+            )
+        reason = (
+            "final_pharmacological_coverage_sufficient"
+            if sufficient else
+            "final_pharmacological_coverage_gap"
+        )
+    else:
+        eligible_effects = set()
+        strong_effects = set()
+        sufficient = len(strong) >= required
+        reason = (
+            "baseline_strong_evidence_sufficient"
+            if sufficient else
+            "baseline_strong_evidence_below_requirement"
+        )
     return {
         "sufficient": sufficient,
         "required_strong_evidence": required,
         "strong_evidence_count": len(strong),
         "selected_evidence_count": len(selected or []),
         "score_threshold": threshold,
+        "question_mode": question_mode,
+        "target_effect_keys": sorted(target_keys),
+        "target_effect_terms": target_terms,
+        "eligible_effect_keys": sorted(eligible_effects),
+        "strong_effect_keys": sorted(strong_effects),
+        "eligible_evidence_ids": [row.get("evidence_id") for row in eligible],
         "strong_evidence_ids": [row.get("evidence_id") for row in strong],
-        "reason": (
-            "baseline_strong_evidence_sufficient"
-            if sufficient else
-            "baseline_strong_evidence_below_requirement"
-        )
+        "reason": reason,
     }
 
 
@@ -613,38 +690,54 @@ def run_qa(
     )
 
     if compound is None:
+        zh_response = response_language == "zh"
         if ambiguous_compound is not None:
             candidates = ambiguous_compound["candidates"]
-            clarification_message = (
+            clarification_message = ((
                 f"“{ambiguous_compound['mention']}”可能指不同化合物。"
                 f"请选择明确的标准名称：{'、'.join(candidates)}。"
                 "本次未沿用上文中的化合物。"
-            )
+            ) if zh_response else (
+                f"'{ambiguous_compound['mention']}' may refer to different compounds. "
+                f"Please choose one canonical name: {', '.join(candidates)}. "
+                "The previous conversation compound was not reused."
+            ))
         elif unresolved_compound_mention is not None:
             suggestion_text = ""
             if compound_suggestions:
-                choices = "、".join(
+                choices = ("、" if zh_response else ", ").join(
                     f"{item['canonical_name']}"
-                    f"（{item['suggested_alias']}）"
+                    f"（{item['suggested_alias']}）" if zh_response else
+                    f"{item['canonical_name']} ({item['suggested_alias']})"
                     for item in compound_suggestions[:3]
                 )
-                suggestion_text = f"您是否指 {choices}？"
+                suggestion_text = (f"您是否指 {choices}？" if zh_response
+                                   else f" Did you mean {choices}?")
                 if any(item.get("requires_suffix_confirmation") for item in compound_suggestions):
-                    suggestion_text += "名称后缀尚未核实，候选不代表与原名称相同。"
+                    suggestion_text += ("名称后缀尚未核实，候选不代表与原名称相同。"
+                                        if zh_response else
+                                        " The name suffix is unverified; suggestions do not establish identity.")
                 if len(compound_suggestions) == 1:
-                    suggestion_text += "若确实指该候选，请回复“是的”，我会按候选重新检索原问题。"
+                    suggestion_text += ("若确实指该候选，请回复“是的”，我会按候选重新检索原问题。"
+                                        if zh_response else
+                                        " Confirm the suggestion to search the original question with that entity.")
 
-            clarification_message = (
+            clarification_message = ((
                 f"检测到可能的新化合物名称“{unresolved_compound_mention}”，"
                 "但尚未匹配到 ATNP 标准名称或中文别名。"
                 "本次未沿用上文中的化合物；请使用数据库英文标准名，"
                 f"或选择确认候选。{suggestion_text}"
-            )
+            ) if zh_response else (
+                f"The possible compound name '{unresolved_compound_mention}' does not match an ATNP "
+                "canonical name or verified alias. The previous conversation compound was not reused. "
+                f"Please use the database canonical English name or confirm a suggestion.{suggestion_text}"
+            ))
         else:
-            clarification_message = (
+            clarification_message = ((
                 "未识别出需要查询的化合物，"
                 "请提供化合物的中文或英文名称。"
-            )
+            ) if zh_response else
+                "No compound was identified. Please provide a Chinese or English compound name.")
 
         return {
             "status": "needs_clarification",
@@ -777,12 +870,35 @@ def run_qa(
         group_max = allocate(total_rerank_max, index)
         group_min = min(int(rerank_min_evidence), group_max)
         def evaluate_candidates(evidence, edges):
-            return rerank_evidence(
+            reranked, stats = rerank_evidence(
                 question=group["retrieval_question"], evidence=evidence, edges=edges,
                 compound=compound, intent=group['intent'], keywords=group['keywords'],
                 relations=group['relations'], min_evidence=max(1,group_min),
                 max_evidence=max(1,group_max), token_budget=allocate(rerank_token_budget,index),
                 score_threshold=rerank_score_threshold, rerank_backend=rerank_backend)
+            selected, compaction_stats = compact_intent_evidence(
+                intent=group["intent"],
+                evidence=reranked,
+                edges=edges,
+                question=group["retrieval_question"],
+                max_evidence=max(1, group_max),
+                token_budget=allocate(rerank_token_budget, index),
+                query_constraints=parsed.get("query_constraints"),
+            )
+            stats = {
+                **stats,
+                "selected_count": len(selected),
+                "estimated_tokens": compaction_stats["after_estimated_tokens"],
+                "evidence_compaction": compaction_stats,
+            }
+            stats["coverage_assessment"] = _assess_agent_need(
+                group["intent"],
+                selected,
+                stats,
+                edges,
+                question=group["retrieval_question"],
+            )
+            return selected, stats
 
         # Always perform the cheap, deterministic baseline first.  Search
         # Agent is a recovery controller for evidence gaps, not the default
@@ -803,12 +919,7 @@ def run_qa(
             baseline_evidence,
             baseline_edges
         )
-        baseline_assessment = _assess_agent_need(
-            group["intent"],
-            baseline_selected,
-            baseline_stats,
-            baseline_edges
-        )
+        baseline_assessment = baseline_stats["coverage_assessment"]
 
         agent_metadata = None
         if search_agent and call_model and not baseline_assessment["sufficient"]:
@@ -846,13 +957,13 @@ def run_qa(
                 initial_evidence=baseline_selected,
                 initial_edges=baseline_edges,
                 initial_eligible_ids=baseline_assessment[
-                    "strong_evidence_ids"
+                    "eligible_evidence_ids"
                 ],
                 initial_feedback={
                     "status": "baseline_coverage_insufficient",
                     "selected_count": len(baseline_selected),
                     "eligible_evidence_ids": baseline_assessment[
-                        "strong_evidence_ids"
+                        "eligible_evidence_ids"
                     ],
                     **baseline_assessment
                 },
@@ -901,19 +1012,6 @@ def run_qa(
                     **baseline_assessment
                 )
 
-        selected, compaction_stats = compact_intent_evidence(
-            intent=group["intent"],
-            evidence=selected,
-            edges=group_edges
-        )
-        group_stats = {
-            **group_stats,
-            "selected_count": len(selected),
-            "estimated_tokens": compaction_stats[
-                "after_estimated_tokens"
-            ],
-            "evidence_compaction": compaction_stats
-        }
         group_stats["fulltext_retrieval"] = {
             "status": fulltext["tool_status"], "passage_count": fulltext.get("passage_count", 0),
             "returned_count": len(fulltext["evidence"]), "error_type": fulltext.get("error_type"),
@@ -1113,7 +1211,27 @@ def run_qa(
         "retrieval_question": retrieval_question
     }
 
-    retrieval_stats.update(describe_retrieval(rerank_group_stats, references))
+    retrieval_stats.update(describe_retrieval(
+        rerank_group_stats, references, response_language=response_language
+    ))
+
+    # A non-empty reference set can still be insufficient for the requested
+    # coverage.  Preserve that distinction after the Agent has exhausted its
+    # bounded local tools instead of reporting the request as fully supported.
+    insufficient_groups = [
+        item["intent"]
+        for item in rerank_group_stats
+        if (item.get("coverage_assessment") or {}).get("sufficient") is False
+        and item.get("agent_triggered")
+    ]
+    retrieval_stats["insufficient_intents"] = insufficient_groups
+    if insufficient_groups:
+        retrieval_stats["evidence_status"] = "partial"
+        retrieval_stats["evidence_message"] = (
+            "当前检索证据仅能部分覆盖问题；补充检索后仍存在明确证据缺口。"
+            if str(response_language).startswith("zh") else
+            "The retrieved evidence covers only part of the question; a clear evidence gap remains after supplementary retrieval."
+        )
 
     for group_stats in retrieval_stats["intent_groups"]:
         group_stats["reference_ids"] = [
@@ -1627,6 +1745,15 @@ def run_qa(
         else:
             status = "ok"
             message = None
+
+    if insufficient_groups:
+        limitation = retrieval_stats["evidence_message"]
+        if status in {"ok", "ready", "coverage_warning"}:
+            message = limitation
+        if answer and limitation not in answer:
+            answer = f"{answer.rstrip()}\n\n> {limitation}"
+        if status == "ok":
+            status = "coverage_warning"
 
     retrieval_stats["generation_attempts"] = generation_attempts
     retrieval_stats["answer_repaired"] = generation_attempts > 1

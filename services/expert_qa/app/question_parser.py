@@ -8,6 +8,8 @@ from app.entity_resolver import (
     suggest_compound_entities,
     suggest_similar_compound_entities
 )
+from app.condition_resolver import match_condition_in_question
+from app.pharmacological_evidence import classify_pharmacological_question
 
 
 # ============================================================
@@ -589,6 +591,21 @@ def detect_intents(question):
     ):
         intents.append("pharmacological_effect")
 
+    # A molecular-target/pathway/mechanism request is not automatically a
+    # second request for a broad pharmacological-effects catalogue.
+    explicit_effect_enumeration = bool(re.search(
+        r"(?:\u54ea\u4e9b|\u4ec0\u4e48|\u6709\u4f55).{0,12}"
+        r"(?:\u836f\u7406|\u6d3b\u6027|\u529f\u80fd|\u4f5c\u7528)|"
+        r"\b(?:what|which|list).{0,30}(?:activities|effects|functions)\b",
+        question, re.IGNORECASE
+    )) and not bool(re.search(
+        r"(?:哪些|什么|有何).{0,16}(?:靶点|通路|机制)|"
+        r"\b(?:what|which|list).{0,30}(?:targets?|pathways?|mechanisms?)\b",
+        question, re.IGNORECASE
+    ))
+    if "target_mechanism" in intents and not explicit_effect_enumeration:
+        intents = [item for item in intents if item != "pharmacological_effect"]
+
     if not intents:
         intents.append("pharmacological_effect")
 
@@ -650,6 +667,21 @@ def parse_question(question):
             )
 
     intents = detect_intents(question)
+    pharmacological_scope = classify_pharmacological_question(question)
+    diseases = match_condition_in_question(question)
+    clinical_efficacy = bool(re.search(
+        r"\u6cbb\u6108|\u4e34\u5e8a\u7597\u6548|\u6cbb\u7597\u6709\u6548|"
+        r"\b(?:cure|curative|clinical efficacy|effective treatment)\b",
+        question, re.IGNORECASE
+    ))
+    query_constraints = {
+        "pharmacological_mode": pharmacological_scope["mode"],
+        "target_effect_keys": pharmacological_scope["target_effect_keys"],
+        "target_effect_terms": pharmacological_scope.get("target_effect_terms", []),
+        "diseases": diseases,
+        "clinical_efficacy": clinical_efficacy,
+        "mechanism_specific": "target_mechanism" in intents,
+    }
     intent = intents[0]
     intent_queries = []
     relations = []
@@ -659,6 +691,17 @@ def parse_question(question):
         config = INTENT_CONFIG.get(detected_intent, {})
         intent_relations = list(config.get("relations", []))
         intent_keywords = list(config.get("keywords", []))
+        if detected_intent in {
+            "pharmacological_effect", "anticancer_activity",
+            "anticancer_mechanism", "disease_association", "target_mechanism"
+        }:
+            intent_keywords.extend(query_constraints["target_effect_keys"])
+            intent_keywords.extend(query_constraints["target_effect_terms"])
+            intent_keywords.extend(
+                term
+                for disease in diseases
+                for term in disease.get("terms", [])
+            )
         intent_queries.append({
             "intent": detected_intent,
             "relations": intent_relations,
@@ -683,7 +726,8 @@ def parse_question(question):
         "intents": intents,
         "intent_queries": intent_queries,
         "relations": relations,
-        "keywords": keywords
+        "keywords": keywords,
+        "query_constraints": query_constraints,
     }
 
 

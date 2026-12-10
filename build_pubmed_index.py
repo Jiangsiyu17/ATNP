@@ -1,3 +1,4 @@
+from pathlib import Path as _ATNP_Path
 import json
 import pickle
 import re
@@ -45,8 +46,8 @@ def build_index(file_path, tag):
 
 
 # 构建索引
-build_index("/data2/jiangsiyu/ATNP_Database/crawler/5_N_all_clean_pubmed_results.jsonl", "N")
-build_index("/data2/jiangsiyu/ATNP_Database/crawler/5_P_all_clean_pubmed_results.jsonl", "P")
+build_index(str(_ATNP_Path(__file__).resolve().parents[0] / 'crawler/5_N_all_clean_pubmed_results.jsonl'), "N")
+build_index(str(_ATNP_Path(__file__).resolve().parents[0] / 'crawler/5_P_all_clean_pubmed_results.jsonl'), "P")
 
 # 保存
 with open("pubmed_index.pkl", "wb") as f:
