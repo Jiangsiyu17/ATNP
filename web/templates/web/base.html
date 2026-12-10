@@ -252,16 +252,61 @@
                 </li>
             </ul>
 
+
             <!-- Global search -->
-            <form class="d-flex" action="{% url 'search' %}" method="get">
+            <form class="d-flex me-lg-3"
+                action="{% url 'search' %}"
+                method="get">
                 <input class="form-control form-control-sm me-2"
-                       type="search"
-                       name="q"
-                       placeholder="Search">
+                    type="search"
+                    name="q"
+                    placeholder="Search">
                 <button class="btn btn-light btn-sm" type="submit">
                     <i class="bi bi-search"></i>
                 </button>
             </form>
+
+            <!-- DeepMASS Account -->
+            <div class="d-flex align-items-center gap-2 mt-2 mt-lg-0">
+
+                {% if request.session.deepmass_user %}
+
+                    <!-- Logged in -->
+                    <span class="text-white small">
+                        <i class="bi bi-person-circle me-1"></i>
+                        {{ request.session.deepmass_user }}
+                    </span>
+
+                    <form action="{% url 'deepmass_logout' %}"
+                        method="post"
+                        class="m-0">
+                        {% csrf_token %}
+                        <button type="submit"
+                                class="btn btn-outline-light btn-sm">
+                            Logout
+                        </button>
+                    </form>
+
+                {% else %}
+
+                    <!-- Login -->
+                    <a href="{% url 'deepmass_login' %}?next={{ request.get_full_path|urlencode }}"
+                    class="btn btn-outline-light btn-sm">
+                        <i class="bi bi-person-circle me-1"></i>
+                        Login
+                    </a>
+
+                    <!-- Register with DeepMASS -->
+                    <a href="http://deepmass.cn/register.html"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="btn btn-light btn-sm">
+                        Register
+                    </a>
+
+                {% endif %}
+
+            </div>
         </div>
     </div>
 </nav>
