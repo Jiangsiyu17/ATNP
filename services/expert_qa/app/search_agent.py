@@ -183,6 +183,7 @@ def run_search_agent(*, question, compound, intent, judge, kg_search,
     stop_reason = 'round_limit'
     started = time.monotonic()
     tool_calls = decision_count = recovery_count = 0
+    controlled_supplement_used = False
     action_feedback = None
     max_decisions = max_rounds + max_recovery_attempts + 1
 
@@ -280,29 +281,57 @@ def run_search_agent(*, question, compound, intent, judge, kg_search,
             tried = {entry.get('tool') for entry in trace if entry.get('tool_executed')}
             remaining = [name for name in ('search_evidence_text', 'search_passages')
                          if name in available_tools and name not in tried]
-            if evaluator and not action['evidence_ids'] and not eligible_ids and remaining and tool_calls < max_rounds:
-                if reject_and_recover('additional_search_required',
-                        'No eligible evidence; try an unused local source: ' + ', '.join(remaining), action=action):
-                    continue
+            if (evaluator and not coverage_sufficient and remaining
+                    and tool_calls < max_rounds and not controlled_supplement_used):
+                gap = feedback.get('coverage_assessment') or feedback
+                keywords = list(dict.fromkeys([
+                    *(gap.get('target_effect_keys') or []),
+                    *(gap.get('target_effect_terms') or []),
+                ]))[:8]
+                if not keywords:
+                    keywords = {
+                        'plant_source': ['isolated', 'derived', 'contains', 'plant source'],
+                        'target_mechanism': ['target', 'protein', 'gene', 'mechanism'],
+                        'pharmacological_effect': ['activity', 'effect', 'experiment', 'result'],
+                        'anticancer_activity': ['anticancer', 'antitumor', 'cancer', 'result'],
+                        'anticancer_mechanism': ['anticancer', 'mechanism', 'pathway', 'target'],
+                        'toxicity': ['toxicity', 'safety', 'adverse', 'dose'],
+                        'pharmacokinetics': ['pharmacokinetics', 'metabolism', 'bioavailability'],
+                    }.get(intent, [])
+                requested_finish = dict(action)
+                action = {'tool': remaining[0], 'keywords': keywords,
+                          'evidence_ids': [],
+                          'reason': 'controlled local supplementation after premature finish'}
+                controlled_supplement_used = True
+                trace.append({
+                    'step': step + 1,
+                    'event': 'controlled_supplement_after_premature_finish',
+                    'requested_action': requested_finish,
+                    'selected_tool': action['tool'],
+                    'keywords': keywords,
+                    'tool_executed': False,
+                })
+            # A premature finish can be converted into one bounded local search.
+            # Only finalize the agent if it is still a finish action afterwards.
+            if action['tool'] == 'finish':
+                if action['evidence_ids'] and not set(action['evidence_ids']).issubset(eligible_ids):
+                    if reject_and_recover('insufficient_after_filter',
+                            'Selected IDs did not pass strict filtering. Search for supporting results or finish with no IDs.',
+                            action=action):
+                        continue
+                    break
+                if evaluator and action['evidence_ids'] and not coverage_sufficient:
+                    if reject_and_recover(
+                            'insufficient_after_filter',
+                            'Eligible evidence still does not meet deterministic coverage requirements. '
+                            'Search for the stated gap or finish with no IDs.', action=action):
+                        continue
+                    break
+                stop_reason = ('sufficient'
+                               if action['evidence_ids'] and coverage_sufficient
+                               else 'insufficient')
+                trace.append({'step': step + 1, **action, 'tool_executed': False})
                 break
-            if action['evidence_ids'] and not set(action['evidence_ids']).issubset(eligible_ids):
-                if reject_and_recover('insufficient_after_filter',
-                        'Selected IDs did not pass strict filtering. Search for supporting results or finish with no IDs.',
-                        action=action):
-                    continue
-                break
-            if evaluator and action['evidence_ids'] and not coverage_sufficient:
-                if reject_and_recover(
-                        'insufficient_after_filter',
-                        'Eligible evidence still does not meet deterministic coverage requirements. '
-                        'Search for the stated gap or finish with no IDs.', action=action):
-                    continue
-                break
-            stop_reason = ('sufficient'
-                           if action['evidence_ids'] and coverage_sufficient
-                           else 'insufficient')
-            trace.append({'step': step + 1, **action, 'tool_executed': False})
-            break
         if tool_calls >= max_rounds:
             break
         signature = (action['tool'],
@@ -426,6 +455,7 @@ def run_search_agent(*, question, compound, intent, judge, kg_search,
             'agent': {'stop_reason': stop_reason, 'stop_message': stop_message, 'trace': trace,
                       'tool_call_count': tool_calls, 'decision_count': decision_count, 'recovery_count': recovery_count,
                       'baseline_fallback_used': fallback_used,
+                      'controlled_supplement_used': controlled_supplement_used,
                       'elapsed_ms': round((time.monotonic() - started) * 1000),
                       'budget': {'max_tool_calls': max_rounds, 'max_decisions': max_decisions,
                                  'max_recovery_attempts': max_recovery_attempts, 'time_seconds': 180},

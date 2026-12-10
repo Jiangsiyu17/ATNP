@@ -191,16 +191,24 @@ def _assess_agent_need(intent, selected, stats, edges=None, question=None):
         )
         if source_id
     }
-    strong = [
-        row for row in (selected or [])
-        if row.get("evidence_sentence")
-        and float(row.get("rerank_score") or 0.0) >= threshold
-        and is_direct_intent_evidence(
-            intent,
-            row,
-            edge_by_id.get(row.get("edge_id"), {})
-        )
-    ]
+    if intent == "plant_source":
+        strong = [
+            row for row in (selected or [])
+            if row.get("evidence_sentence")
+            and row.get("evidence_assessment", {}).get("eligible")
+            and row.get("evidence_assessment", {}).get("strength") in {"strong", "moderate"}
+        ]
+    else:
+        strong = [
+            row for row in (selected or [])
+            if row.get("evidence_sentence")
+            and float(row.get("rerank_score") or 0.0) >= threshold
+            and is_direct_intent_evidence(
+                intent,
+                row,
+                edge_by_id.get(row.get("edge_id"), {})
+            )
+        ]
     eligible = [
         row for row in (selected or [])
         if (
@@ -682,38 +690,54 @@ def run_qa(
     )
 
     if compound is None:
+        zh_response = response_language == "zh"
         if ambiguous_compound is not None:
             candidates = ambiguous_compound["candidates"]
-            clarification_message = (
+            clarification_message = ((
                 f"“{ambiguous_compound['mention']}”可能指不同化合物。"
                 f"请选择明确的标准名称：{'、'.join(candidates)}。"
                 "本次未沿用上文中的化合物。"
-            )
+            ) if zh_response else (
+                f"'{ambiguous_compound['mention']}' may refer to different compounds. "
+                f"Please choose one canonical name: {', '.join(candidates)}. "
+                "The previous conversation compound was not reused."
+            ))
         elif unresolved_compound_mention is not None:
             suggestion_text = ""
             if compound_suggestions:
-                choices = "、".join(
+                choices = ("、" if zh_response else ", ").join(
                     f"{item['canonical_name']}"
-                    f"（{item['suggested_alias']}）"
+                    f"（{item['suggested_alias']}）" if zh_response else
+                    f"{item['canonical_name']} ({item['suggested_alias']})"
                     for item in compound_suggestions[:3]
                 )
-                suggestion_text = f"您是否指 {choices}？"
+                suggestion_text = (f"您是否指 {choices}？" if zh_response
+                                   else f" Did you mean {choices}?")
                 if any(item.get("requires_suffix_confirmation") for item in compound_suggestions):
-                    suggestion_text += "名称后缀尚未核实，候选不代表与原名称相同。"
+                    suggestion_text += ("名称后缀尚未核实，候选不代表与原名称相同。"
+                                        if zh_response else
+                                        " The name suffix is unverified; suggestions do not establish identity.")
                 if len(compound_suggestions) == 1:
-                    suggestion_text += "若确实指该候选，请回复“是的”，我会按候选重新检索原问题。"
+                    suggestion_text += ("若确实指该候选，请回复“是的”，我会按候选重新检索原问题。"
+                                        if zh_response else
+                                        " Confirm the suggestion to search the original question with that entity.")
 
-            clarification_message = (
+            clarification_message = ((
                 f"检测到可能的新化合物名称“{unresolved_compound_mention}”，"
                 "但尚未匹配到 ATNP 标准名称或中文别名。"
                 "本次未沿用上文中的化合物；请使用数据库英文标准名，"
                 f"或选择确认候选。{suggestion_text}"
-            )
+            ) if zh_response else (
+                f"The possible compound name '{unresolved_compound_mention}' does not match an ATNP "
+                "canonical name or verified alias. The previous conversation compound was not reused. "
+                f"Please use the database canonical English name or confirm a suggestion.{suggestion_text}"
+            ))
         else:
-            clarification_message = (
+            clarification_message = ((
                 "未识别出需要查询的化合物，"
                 "请提供化合物的中文或英文名称。"
-            )
+            ) if zh_response else
+                "No compound was identified. Please provide a Chinese or English compound name.")
 
         return {
             "status": "needs_clarification",
@@ -1187,7 +1211,27 @@ def run_qa(
         "retrieval_question": retrieval_question
     }
 
-    retrieval_stats.update(describe_retrieval(rerank_group_stats, references))
+    retrieval_stats.update(describe_retrieval(
+        rerank_group_stats, references, response_language=response_language
+    ))
+
+    # A non-empty reference set can still be insufficient for the requested
+    # coverage.  Preserve that distinction after the Agent has exhausted its
+    # bounded local tools instead of reporting the request as fully supported.
+    insufficient_groups = [
+        item["intent"]
+        for item in rerank_group_stats
+        if (item.get("coverage_assessment") or {}).get("sufficient") is False
+        and item.get("agent_triggered")
+    ]
+    retrieval_stats["insufficient_intents"] = insufficient_groups
+    if insufficient_groups:
+        retrieval_stats["evidence_status"] = "partial"
+        retrieval_stats["evidence_message"] = (
+            "当前检索证据仅能部分覆盖问题；补充检索后仍存在明确证据缺口。"
+            if str(response_language).startswith("zh") else
+            "The retrieved evidence covers only part of the question; a clear evidence gap remains after supplementary retrieval."
+        )
 
     for group_stats in retrieval_stats["intent_groups"]:
         group_stats["reference_ids"] = [
@@ -1701,6 +1745,15 @@ def run_qa(
         else:
             status = "ok"
             message = None
+
+    if insufficient_groups:
+        limitation = retrieval_stats["evidence_message"]
+        if status in {"ok", "ready", "coverage_warning"}:
+            message = limitation
+        if answer and limitation not in answer:
+            answer = f"{answer.rstrip()}\n\n> {limitation}"
+        if status == "ok":
+            status = "coverage_warning"
 
     retrieval_stats["generation_attempts"] = generation_attempts
     retrieval_stats["answer_repaired"] = generation_attempts > 1

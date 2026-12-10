@@ -69,7 +69,8 @@ def assessment_condition(question):
     return condition
 
 
-def validate_assessment_task(answer, references, evidence_verified, assessment_kind=None):
+def validate_assessment_task(answer, references, evidence_verified, assessment_kind=None,
+                             assessment_complete=None):
     first = (answer or '').split('\n', 1)[0]
     conclusion = bool(re.search(
         r'^不能仅凭|^本次检索到的证据不足以认定|'
@@ -78,11 +79,13 @@ def validate_assessment_task(answer, references, evidence_verified, assessment_k
     ))
     citations = validate_citations(answer or '', references)
     direct = assessment_kind == 'direct_clinical_efficacy'
-    return {'valid': conclusion and bool(references) and evidence_verified and citations['valid'],
+    complete = evidence_verified if assessment_complete is None else bool(assessment_complete)
+    return {'valid': conclusion and complete and citations['valid'],
             'method': ('direct_clinical_efficacy_contract' if direct
                        else 'preclinical_extrapolation_contract'),
             'conclusion_first': conclusion,
-            'evidence_verified': evidence_verified, 'has_references': bool(references),
+            'evidence_verified': evidence_verified, 'assessment_complete': complete,
+            'has_references': bool(references),
             'scope': ('Whether retrieved disease-matched human intervention evidence establishes the requested efficacy; '
                       'not absence of all research.' if direct else
                       'Whether the stated preclinical premise alone establishes human efficacy; not all clinical literature.')}
@@ -178,23 +181,35 @@ def run_clinical_assessment(question, parsed, *, model=None, judge=None, event=N
     else:
         conclusion = (f'不能仅凭题述的细胞或动物实验认定人体临床疗效（{compound}，{condition["label"]}）。' if zh else
                       f'Preclinical experiments alone cannot establish human clinical efficacy ({compound}, {condition["label"]}).')
-    lines = [conclusion, ('对应临床干预证据如下：' if direct_efficacy else '对应实验范围的文献证据如下：')
-             if zh else ('Matching clinical-intervention evidence:' if direct_efficacy
-                         else 'Evidence of the experimental scope:')]
-    for ref in references:
-        for evidence in ref['evidence']:
-            lines.append(evidence['sentence'] + ' [' + ref['id'] + ']')
-    if not references:
-        lines.append('本次未获得通过核验的对应实验文献，证据核对尚未完成。' if zh else
-                     'No matching experimental evidence passed verification; the evidence assessment is incomplete.')
+    lines = [conclusion]
+    if references:
+        lines.append(('对应临床干预证据如下：' if direct_efficacy else '对应实验范围的文献证据如下：')
+                     if zh else ('Matching clinical-intervention evidence:' if direct_efficacy
+                                 else 'Evidence of the experimental scope:'))
+        for ref in references:
+            for evidence in ref['evidence']:
+                lines.append(evidence['sentence'] + ' [' + ref['id'] + ']')
+    elif not records:
+        lines.append('本次有界检索未获得该疾病对应的人体干预证据。' if zh else
+                     'This bounded search retrieved no disease-matched human intervention evidence.')
+    elif status == 'completed':
+        lines.append('候选证据已核验，但没有记录通过临床证据要求。' if zh else
+                     'Candidate records were reviewed, but none passed the clinical-evidence criteria.')
+    elif status == 'error':
+        lines.append('候选证据核验失败，当前无法作出临床疗效判断。' if zh else
+                     'Candidate verification failed, so clinical efficacy cannot currently be assessed.')
+    else:
+        lines.append('候选证据尚未执行核验，当前无法作出临床疗效判断。' if zh else
+                     'Candidate verification was not run, so clinical efficacy cannot currently be assessed.')
     lines.append('本判断不代表已检索全部临床研究，也不证明不存在人体疗效证据。' if zh else
                  'This does not evaluate all clinical studies or establish absence of human-efficacy evidence.')
     answer = '\n\n'.join(lines)
     assessment_kind = ('direct_clinical_efficacy' if direct_efficacy
                        else 'preclinical_extrapolation')
     task = validate_assessment_task(
-        answer, references, bool(selected) and status == 'completed', assessment_kind)
-    return {**base, 'status': 'ok' if task['valid'] else 'no_evidence', 'message': None,
+        answer, references, bool(selected) and status == 'completed', assessment_kind,
+        assessment_complete=(status == 'completed' or not records))
+    return {**base, 'status': 'ok' if selected and task['valid'] else 'no_evidence', 'message': None,
         'answer': answer, 'references': references, 'candidate_edges': graph['edges'], 'candidate_evidence': raw,
         'relevant_edges': graph['edges'], 'relevant_evidence': selected, 'prompt': prompt,
         'citation_validation': validate_citations(answer, references), 'answer_coverage_validation': task,
@@ -206,6 +221,8 @@ def run_clinical_assessment(question, parsed, *, model=None, judge=None, event=N
             'budget': {'max_verification_calls': 1, 'max_candidates': 12, 'max_references': 3,
                        'verification_timeout_seconds': 45, 'scheduling_seconds': 90},
             'stage_timings_ms': timings, 'fulltext_status': fulltext['tool_status'],
-            'stop_reason': 'task_completed' if task['valid'] else 'evidence_verification_incomplete',
+            'stop_reason': ('task_completed' if selected and task['valid'] else
+                            'no_matching_clinical_evidence' if task['valid'] else
+                            'evidence_verification_incomplete'),
             'verification_method': 'bounded_experiment_check_and_extractive_quotes',
-            'evidence_status': 'supported' if selected else 'none'}}
+            'evidence_status': 'supported' if selected else 'no_supporting_evidence'}}

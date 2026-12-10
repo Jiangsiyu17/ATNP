@@ -33,6 +33,26 @@ IDENTITY_EVIDENCE = re.compile(
     r"(?:是一种|属于|前药|抑制剂|药物类别)",
     re.IGNORECASE
 )
+SOURCE_EXCLUSION = re.compile(
+    r"\b(?:purchased\s+from|commercially\s+(?:available|obtained)|"
+    r"synthe(?:tic|sized|sised)|microbial\s+(?:transformation|conversion)|"
+    r"biotransform\w*)\b",
+    re.IGNORECASE,
+)
+DIRECT_SOURCE = re.compile(
+    r"\b(?:isolat\w*|extract\w*|obtain\w*|deriv\w*)\s+from\b|"
+    r"\b(?:natural(?:ly)?\s+occurr\w*|source[sd]?\s+from)\b",
+    re.IGNORECASE,
+)
+CONSTITUENT_SOURCE = re.compile(
+    r"\b(?:contains?|contain(?:ing|ed)|constituents?|major\s+saponin)\b",
+    re.IGNORECASE,
+)
+EXTRACT_DETECTION = re.compile(
+    r"\b(?:detect\w*|identif\w*|found|present)\b.{0,100}\b(?:extract|fraction)s?\b|"
+    r"\b(?:extract|fraction)s?\b.{0,100}\b(?:detect\w*|identif\w*|contain\w*)\b",
+    re.IGNORECASE,
+)
 
 
 def _normalize(value):
@@ -116,6 +136,46 @@ def _source_key(item, edge):
     return _normalize(value)
 
 
+def assess_plant_source_evidence(item, edge=None):
+    """Assess an explicit botanical-source relation independently of rerank score."""
+
+    edge = edge or {}
+    sentence = str(item.get("evidence_sentence") or "").strip()
+    title = str(item.get("title") or "").strip()
+    attribution = item.get("compound_attribution") or {}
+    if attribution and not attribution.get("accepted", False):
+        return {"eligible": False, "evidence_role": "wrong_compound",
+                "strength": "none", "reason": attribution.get("mode") or "attribution_rejected"}
+    if edge.get("relation") not in {
+            "isolated_from", "extracted_from", "derived_from", "produced_by",
+            "biosynthesized_in", "contains"}:
+        return {"eligible": False, "evidence_role": "unsupported_relation",
+                "strength": "none", "reason": "unsupported_source_relation"}
+    plant = edge.get("plant_entity") or {}
+    names = [str(value).strip() for value in (
+        plant.get("scientific_name"), plant.get("canonical_name"),
+        edge.get("tail_name"), *(plant.get("raw_names") or []),
+    ) if str(value or "").strip()]
+    sentence_names = [name for name in names if name.casefold() in sentence.casefold()]
+    title_names = [name for name in names if name.casefold() in title.casefold()]
+    if not sentence or SOURCE_EXCLUSION.search(f"{title} {sentence}"):
+        return {"eligible": False, "evidence_role": "excluded_source_context",
+                "strength": "none", "reason": "synthetic_commercial_or_microbial_source"}
+    if sentence_names and DIRECT_SOURCE.search(sentence):
+        role, strength, reason = "direct_isolation", "strong", "explicit_isolated_or_derived_from"
+    elif sentence_names and CONSTITUENT_SOURCE.search(sentence):
+        role, strength, reason = "natural_occurrence", "strong", "explicit_plant_contains_compound"
+    elif (sentence_names or title_names) and EXTRACT_DETECTION.search(sentence):
+        role, strength, reason = "extract_detection", "moderate", "compound_detected_in_named_plant_extract"
+    else:
+        return {"eligible": False, "evidence_role": "comention",
+                "strength": "none", "reason": "plant_relation_not_explicit_in_text"}
+    if INDIRECT_STUDY.search(f"{title} {sentence}"):
+        role, strength, reason = "review", "supporting", "review_level_source_summary"
+    return {"eligible": True, "evidence_role": role, "strength": strength,
+            "reason": reason, "matched_plant_names": sentence_names or title_names}
+
+
 def is_direct_intent_evidence(intent, item, edge=None):
     """Whether one row can directly support an answer for ``intent``.
 
@@ -132,20 +192,8 @@ def is_direct_intent_evidence(intent, item, edge=None):
         return False
 
     if intent == "plant_source":
-        if edge.get("relation") not in {
-            "isolated_from", "extracted_from", "derived_from",
-            "produced_by", "biosynthesized_in", "contains"
-        }:
-            return False
-        plant = edge.get("plant_entity") or {}
-        name = str(
-            plant.get("scientific_name")
-            or plant.get("canonical_name")
-            or edge.get("tail_name")
-            or ""
-        ).strip()
-        searchable = f"{title} {sentence}".casefold()
-        return bool(name and name.casefold() in searchable)
+        assessment = assess_plant_source_evidence(item, edge)
+        return assessment["eligible"] and assessment["strength"] in {"strong", "moderate"}
 
     if intent == "pharmacological_effect":
         assessment = assess_intent_evidence(intent, item, edge)
@@ -161,6 +209,14 @@ def assess_intent_evidence(intent, item, edge=None):
     """Return a stable structured assessment for one intent/evidence pair."""
 
     edge = edge or {}
+    if intent == "plant_source":
+        assessment = assess_plant_source_evidence(item, edge)
+        return {
+            **assessment,
+            "polarity": "positive" if assessment["eligible"] else "unknown",
+            "attribution_scope": "parent_compound" if assessment["eligible"] else "unknown",
+            "effect_keys": [],
+        }
     if intent == "pharmacological_effect":
         return assess_pharmacological_evidence(item, edge)
     eligible = is_direct_intent_evidence(intent, item, edge)
@@ -359,9 +415,14 @@ def compact_intent_evidence(
         disease_rejected = before - len(ranked)
 
     if intent == "plant_source":
+        source_assessed = [
+            (item, edge, assess_intent_evidence(intent, item, edge))
+            for item, edge in ranked
+        ]
         direct_ranked = [
-            pair for pair in ranked
-            if is_direct_intent_evidence(intent, pair[0], pair[1])
+            ({**item, "evidence_assessment": assessment}, edge)
+            for item, edge, assessment in source_assessed
+            if assessment["eligible"]
         ]
         selected = _diverse_take(direct_ranked, _source_key, 3, fill=True)
         strategy = "representative_plant_sources"
@@ -416,6 +477,17 @@ def compact_intent_evidence(
         stats["disease_constraints"] = [
             disease.get("canonical_name") or disease.get("mention")
             for disease in disease_constraints
+        ]
+    if intent == "plant_source":
+        stats["assessment_reasons"] = dict(sorted(Counter(
+            assessment["reason"] for _item, _edge, assessment in source_assessed
+        ).items()))
+        stats["eligible_evidence_ids"] = [
+            item.get("evidence_id") for item in selected
+        ]
+        stats["strong_evidence_ids"] = [
+            item.get("evidence_id") for item in selected
+            if item.get("evidence_assessment", {}).get("strength") in {"strong", "moderate"}
         ]
     if intent == "pharmacological_effect":
         reason_counts = {}

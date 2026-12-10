@@ -13,6 +13,17 @@ BOTANICAL_WITH_AUTHOR = re.compile(
     r"^([A-Z][A-Za-z.-]+\s+[a-z][A-Za-z.-]+)"
     r"(?:\s+(?:[A-Z][A-Za-z.-]*\.?)(?:\s+[A-Z][A-Za-z.-]*\.?)*)$"
 )
+PLANT_PART = re.compile(
+    r"\b(?:rhizomes?|roots?|fructus|fruits?|leaves|leaf|bark|seeds?|peels?|"
+    r"flowers?|stems?|aerial\s+parts?)\b|根茎|根|果实|叶|树皮|种子|果皮|花|茎|地上部分",
+    re.IGNORECASE,
+)
+EXPLICIT_ALIAS_BRIDGE = re.compile(
+    r"\b(?:is|are)\s+(?:an?\s+)?(?:fruit|herb|medicinal\s+material)?\s*of\b|"
+    r"\b(?:also\s+known\s+as|botanical(?:ly)?\s+(?:identified|named)\s+as)\b|"
+    r"即|又名|学名为",
+    re.IGNORECASE,
+)
 
 
 def _source_key(value):
@@ -65,16 +76,21 @@ def _merge_sources(records):
                 "aliases": set(record["aliases"]),
                 "names": [record["name"]],
                 "ids": set(record["ids"]),
+                "parts": {part: set(ids) for part, ids in record.get("parts", {}).items()},
             })
             continue
         target = overlapping[0]
         target["aliases"].update(record["aliases"])
         target["names"].append(record["name"])
         target["ids"].update(record["ids"])
+        for part, ids in record.get("parts", {}).items():
+            target["parts"].setdefault(part, set()).update(ids)
         for extra in overlapping[1:]:
             target["aliases"].update(extra["aliases"])
             target["names"].extend(extra["names"])
             target["ids"].update(extra["ids"])
+            for part, ids in extra.get("parts", {}).items():
+                target["parts"].setdefault(part, set()).update(ids)
             groups.remove(extra)
 
     for group in groups:
@@ -106,7 +122,8 @@ def build_source_answer(references, language):
             if 'plant_source' not in evidence.get('intent_groups', []):
                 continue
             for relation in evidence.get('relations', []):
-                if relation.get('relation') not in {'isolated_from', 'extracted_from', 'derived_from'}:
+                if relation.get('relation') not in {
+                        'isolated_from', 'extracted_from', 'derived_from', 'contains'}:
                     continue
                 plant = relation.get('plant_entity') or {}
                 names = [str(value).strip() for value in (
@@ -128,11 +145,14 @@ def build_source_answer(references, language):
                     'name': name,
                     'ids': set(),
                     'aliases': set().union(*(_source_aliases(value) for value in names)),
+                    'parts': {},
                 })
                 if (not STANDALONE_BINOMIAL.match(record['name'])
                         and STANDALONE_BINOMIAL.match(name)):
                     record['name'] = name
                 record['ids'].add(reference['id'])
+                for part in dict.fromkeys(match.group(0) for match in PLANT_PART.finditer(text)):
+                    record['parts'].setdefault(part, set()).add(reference['id'])
     if not sources:
         return None
     if language == 'zh':
@@ -140,11 +160,31 @@ def build_source_answer(references, language):
     else:
         lines = ['### Plant source']
     records = list(sources.values())
+    evidence_texts = [
+        str(reference.get('title') or '') + ' ' + str(evidence.get('sentence') or '')
+        for reference in references for evidence in reference.get('evidence', [])
+        if 'plant_source' in evidence.get('intent_groups', [])
+    ]
+    for left_index, left in enumerate(records):
+        for right in records[left_index + 1:]:
+            if any(EXPLICIT_ALIAS_BRIDGE.search(text)
+                   and any(name.casefold() in text.casefold() for name in [left['name']])
+                   and any(name.casefold() in text.casefold() for name in [right['name']])
+                   for text in evidence_texts):
+                bridge = {_source_key(left['name']), _source_key(right['name'])}
+                left['aliases'].update(bridge)
+                right['aliases'].update(bridge)
     for source in _merge_sources(records):
         name, ids = source["display_name"], source["ids"]
         citations = ''.join(f'[{identifier}]' for identifier in sorted(ids))
+        parts = []
+        for part, part_ids in sorted(source.get("parts", {}).items()):
+            part_citations = ''.join(f'[{identifier}]' for identifier in sorted(part_ids))
+            parts.append(f"{part} {part_citations}")
+        part_text = ("；部位：" + "、".join(parts)) if language == 'zh' and parts else (
+            "; part: " + ", ".join(parts) if parts else "")
         if language == 'zh':
-            lines.append(f'- {name} {citations}。')
+            lines.append(f'- {name} {citations}{part_text}。')
         else:
-            lines.append(f'- {name} {citations}.')
+            lines.append(f'- {name} {citations}{part_text}.')
     return '\n'.join(lines)

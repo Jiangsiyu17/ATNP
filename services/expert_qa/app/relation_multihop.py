@@ -17,11 +17,12 @@ from app.citation_validator import validate_citations
 from app.compound_discovery import run_discovery
 from app.context_builder import retrieve_qa_candidates
 from app.dynamic_reranker import rerank_evidence
-from app.entity_resolver import DB_PATH, resolve_compound_name
+from app.entity_resolver import DB_PATH, get_unambiguous_compound_terms, resolve_compound_name
 from app.language_validator import detect_question_language, validate_answer_language
 from app.literature_tools import search_passages
 from app.reference_builder import build_references
 from app.request_queue import RequestCancelled
+from app.study_context import attach_condition_context
 
 
 RELATIONS = [
@@ -106,6 +107,115 @@ def _resolve_kg_entities_in_text(text, allowed_types, limit=20):
     return list(resolved.values())
 
 
+_PURPOSE_ONLY = re.compile(
+    r"\b(?:aim(?:ed)?\s+to|purpose\s+was\s+to|sought\s+to|"
+    r"investigat(?:e|ed|ing)|determin(?:e|ed)\s+whether|establish\s+if)\b",
+    re.I,
+)
+
+
+def _condition_match(row, terms):
+    sentence = str(row.get("evidence_sentence") or "")
+    title = str(row.get("title") or "")
+    if any(_mentions(sentence, term) for term in terms):
+        return True, "sentence"
+    definitions = (row.get("condition_context") or {}).get("definitions", {})
+    for abbreviation, definition in definitions.items():
+        if (_mentions(sentence, abbreviation)
+                and any(_mentions(definition.get("term"), term) for term in terms)):
+            return True, "same_paper_abbreviation"
+    # A paper title can establish disease scope for an evidence sentence, but
+    # never supplies the target relation itself.
+    if any(_mentions(title, term) for term in terms):
+        return True, "same_record_title"
+    return False, "condition_not_explicit"
+
+
+def _classify_seed_relation(sentence, compound, entity):
+    """Classify an explicit first-hop relation without inventing a target."""
+
+    text = re.sub(r"\s+", " ", str(sentence or ""))
+    escaped_entity = re.escape(str(entity))
+    escaped_compound = re.escape(str(compound))
+    if not (_mentions(text, entity) and _mentions(text, compound)):
+        return None, "compound_or_entity_not_explicit"
+    observed_patterns = (
+        ("targets", rf"\btarget(?:s|ed|ing)?\s+(?:the\s+)?{escaped_entity}\b|"
+                    rf"\b{escaped_compound}\b.{{0,80}}\btarget(?:s|ed|ing)?\b.{{0,30}}{escaped_entity}\b"),
+        ("binds_to", rf"\bb(?:ind|inds|ound|inding)\b.{{0,50}}{escaped_entity}\b"),
+        ("decreases", rf"\b(?:downregulat\w*|decreas\w*|reduc\w*|suppress\w*)\b"
+                      rf".{{0,80}}(?:expression\s+of\s+)?{escaped_entity}\b"),
+        ("increases", rf"\b(?:upregulat\w*|increas\w*|activat\w*)\b"
+                      rf".{{0,80}}(?:expression\s+of\s+)?{escaped_entity}\b"),
+        ("inhibits", rf"\b(?:inhibit\w*|block\w*)\b.{{0,70}}{escaped_entity}\b|"
+                     rf"{escaped_entity}\b.{{0,100}}\bpharmacological\s+inhibition\s+with\s+"
+                     rf"{escaped_compound}\b"),
+        ("regulates", rf"\b(?:regulat\w*|modulat\w*)\b.{{0,70}}{escaped_entity}\b"),
+    )
+    for relation, pattern in observed_patterns:
+        if re.search(pattern, text, re.I):
+            # A proposed/aimed relation is not rescued merely because its
+            # intended direction is named after the purpose clause.
+            entity_position = re.search(escaped_entity, text, re.I).start()
+            preceding = text[max(0, entity_position - 180):entity_position]
+            if _PURPOSE_ONLY.search(preceding) and not re.search(
+                    rf"\b(?:show\w*|demonstrat\w*|found|result\w*)\b.{{0,120}}{escaped_entity}\b",
+                    text, re.I):
+                return None, "research_purpose_only"
+            return relation, "explicit_observed_relation"
+    if _PURPOSE_ONLY.search(text):
+        return None, "research_purpose_only"
+    return None, "entity_comention_without_relation"
+
+
+def _seed_relation_candidates(seed_evidence, compound, allowed_types, condition_terms):
+    rows = attach_condition_context(list(seed_evidence or []), condition_terms)
+    candidates, edges, reasons = [], [], defaultdict(int)
+    if not rows:
+        return candidates, edges, {}
+    compound_terms = get_unambiguous_compound_terms(compound) or [compound]
+    for row in rows:
+        sentence = str(row.get("evidence_sentence") or "")
+        if not any(_mentions(sentence, term) for term in compound_terms):
+            reasons["compound_not_explicit"] += 1
+            continue
+        condition_ok, condition_basis = _condition_match(row, condition_terms)
+        if condition_terms and not condition_ok:
+            reasons["condition_not_explicit"] += 1
+            continue
+        entities = _resolve_kg_entities_in_text(sentence, allowed_types)
+        if not entities:
+            reasons["no_exact_kg_entity"] += 1
+            continue
+        for entity in entities:
+            relation, reason = _classify_seed_relation(
+                sentence, compound, entity["tail_name"])
+            if relation is None:
+                reasons[reason] += 1
+                continue
+            source_id = row.get("evidence_id")
+            edge_id = f"first-hop-entity:{source_id}:{entity['tail_id']}"
+            synthetic_edge = {"edge_id": edge_id, "relation": relation, **entity}
+            edges.append(synthetic_edge)
+            candidates.append({
+                **row,
+                "compound": compound,
+                "source_evidence_id": source_id,
+                "evidence_id": f"first-hop-relation:{source_id}:{entity['tail_id']}",
+                "source_edge_id": row.get("edge_id"),
+                "edge_id": edge_id,
+                "linked_entity": entity["tail_name"],
+                "linked_entity_id": entity["tail_id"],
+                "linked_entity_type": entity["tail_type"],
+                "linked_relation": relation,
+                "condition_match": condition_ok,
+                "condition_match_basis": condition_basis,
+                "intent_groups": ["target_mechanism"],
+                "retrieval_source": "first_hop_reuse",
+            })
+    return candidates, edges, dict(sorted(reasons.items()))
+
+
 def retrieve_compound_relations(compound, entity_kind, *, condition=None,
                                 seed_evidence=None, rerank_backend=None):
     """Retrieve KG-nominated targets/pathways and their literature evidence."""
@@ -142,16 +252,11 @@ def retrieve_compound_relations(compound, entity_kind, *, condition=None,
     known_edges = list({edge.get("tail_id") or edge.get("tail_name"): edge
                         for edge in edges}.values())
     supplementary = []
-    # Reuse an already verified first-hop relation only when it carries a
-    # structured entity. Do not extract arbitrary target names from free text.
-    for row in seed_evidence or []:
-        if (row.get("linked_entity_type") in allowed_types
-                and row.get("linked_entity")
-                and (not condition_terms or any(_mentions(row.get("evidence_sentence"), term)
-                                                for term in condition_terms))):
-            supplementary.append({**row, "compound": compound,
-                                  "intent_groups": ["target_mechanism"],
-                                  "retrieval_source": "first_hop_reuse"})
+    seed_candidates, seed_edges, seed_rejections = _seed_relation_candidates(
+        seed_evidence, compound, allowed_types, condition_terms)
+    supplementary.extend(seed_candidates)
+    edges.extend(seed_edges)
+    known_edges.extend(seed_edges)
     fulltext_status = "not_run"
     fulltext = search_passages(
         compound,
@@ -161,9 +266,12 @@ def retrieve_compound_relations(compound, entity_kind, *, condition=None,
     )
     fulltext_status = fulltext.get("tool_status", "ok")
     discovered_entity_count = 0
+    fulltext_condition_rejected_count = 0
     for row in fulltext.get("evidence", []):
         sentence = row.get("evidence_sentence") or ""
-        if condition_terms and not any(_mentions(sentence, term) for term in condition_terms):
+        condition_ok, condition_basis = _condition_match(row, condition_terms)
+        if condition_terms and not condition_ok:
+            fulltext_condition_rejected_count += 1
             continue
         matched_edges = [edge for edge in known_edges
                          if _mentions(sentence, edge.get("tail_name"))]
@@ -191,6 +299,8 @@ def retrieve_compound_relations(compound, entity_kind, *, condition=None,
                     "linked_entity_id": edge.get("tail_id"),
                     "linked_entity_type": edge.get("tail_type"),
                     "linked_relation": edge.get("relation"),
+                    "condition_match": condition_ok,
+                    "condition_match_basis": condition_basis,
                     "intent_groups": ["target_mechanism"],
                     "retrieval_source": "local_fulltext_linked_to_kg_entity",
             })
@@ -227,6 +337,10 @@ def retrieve_compound_relations(compound, entity_kind, *, condition=None,
         "candidate_count": len(annotated_evidence),
         "kg_candidate_count": len(evidence),
         "supplementary_candidate_count": len(supplementary),
+        "first_hop_reuse_count": len(seed_candidates),
+        "first_hop_rejection_reasons": seed_rejections,
+        "fulltext_candidate_count": len(fulltext.get("evidence", [])),
+        "fulltext_condition_rejected_count": fulltext_condition_rejected_count,
         "fulltext_resolved_entity_count": discovered_entity_count,
         "condition": condition_label,
         "fulltext_status": fulltext_status,
@@ -246,7 +360,8 @@ def _verify_compound_relation_batch(rows, judge, *, condition=None):
         "Return ONLY JSON {\"supported_evidence_ids\":[\"M1\"]}. Include a record only "
         "when the sentence explicitly names the compound (or an unambiguous synonym), "
         "the supplied entity, and reports the supplied relation as a finding. Reject mere "
-        "background, predictions/docking without a reported experimental relation, another "
+        "background, study aims/questions (for example 'aimed to establish whether'), "
+        "predictions/docking without a reported experimental relation, another "
         "compound, derivatives, mixtures, and negated or uncertain relations. If condition "
         "is supplied, the evidence sentence must explicitly place this relation in that exact "
         "disease/function context; another disease is not interchangeable. Never invent IDs.\n"
@@ -258,6 +373,7 @@ def _verify_compound_relation_batch(rows, judge, *, condition=None):
                 "relation": row["linked_relation"],
                 "entity": row["linked_entity"],
                 "entity_type": row["linked_entity_type"],
+                "condition_match_basis": row.get("condition_match_basis"),
                 "title": str(row.get("title") or "")[:300],
                 "sentence": str(row.get("evidence_sentence") or "")[:1800]
             } for key, row in records.items()]
@@ -289,10 +405,8 @@ def verify_compound_relations(rows, judge, *, condition=None):
     original_count = len(rows or [])
     condition_terms = list((condition or {}).get("terms") or [])
     if condition_terms:
-        rows = [row for row in rows if any(
-            _mentions(row.get("evidence_sentence"), term)
-            for term in condition_terms
-        )]
+        rows = [row for row in rows if row.get("condition_match") or _condition_match(
+            row, condition_terms)[0]]
     if not rows or judge is None:
         return [], {"status": "not_run", "reviewed_count": 0, "batch_count": 0,
                     "condition_rejected_count": original_count - len(rows or [])}
@@ -427,9 +541,12 @@ def run_condition_compound_target(question, plan, *, model=None, activity_judge=
     if first["status"] != "ok":
         return first
     activities = {}
+    activity_rows_by_compound = defaultdict(list)
     for row in first["relevant_evidence"]:
         if row.get("evidence_role") != "conflict_context":
             activities.setdefault(row["compound"], row)
+            if len(activity_rows_by_compound[row["compound"]]) < 6:
+                activity_rows_by_compound[row["compound"]].append(row)
     activities = dict(list(activities.items())[:MAX_COMPOUNDS])
     condition = plan["discovery_plan"]["condition"]
     condition_view = {"label": condition.get("label"), "terms": condition.get("terms", [])}
@@ -441,8 +558,9 @@ def run_condition_compound_target(question, plan, *, model=None, activity_judge=
             continue
         rows, candidates, edges, stats = retrieve_compound_relations(
             compound, "target", condition=condition_view,
-            seed_evidence=[activities[compound]],
+            seed_evidence=activity_rows_by_compound[compound],
             rerank_backend=rerank_backend)
+        stats["first_hop_seed_count"] = len(activity_rows_by_compound[compound])
         scoped = [{**row, "source_evidence_id": row.get("source_evidence_id", row["evidence_id"]),
                    "evidence_id": f"hop2-target:{index}:{row['evidence_id']}"} for row in rows]
         raw_candidates.extend({**row, "compound": compound,

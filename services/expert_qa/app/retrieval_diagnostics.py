@@ -2,7 +2,8 @@
 from app.reference_builder import _reference_key
 
 
-def describe_retrieval(groups, references):
+def describe_retrieval(groups, references, response_language=None):
+    zh = response_language is None or str(response_language).startswith('zh')
     supported = {_reference_key(r) for r in references}
     lead_map, sources = {}, []
     missing = []
@@ -48,11 +49,20 @@ def describe_retrieval(groups, references):
                    'external_europe_pmc' not in row['retrieval_sources'])[:5]
     if references:
         status = 'partial' if missing else 'supported'
-        message = '部分问题尚无通过筛选的证据。' if missing else None
+        message = (('部分问题尚无通过筛选的证据。' if zh else
+                    'No evidence passed screening for part of the question.')
+                   if missing else None)
     else:
         status = 'related_leads_only' if leads else 'no_supporting_evidence'
-        message = ('检索到与该化合物相关的文献线索，但现有摘录未通过本问题的证据筛选，不能据此给出结论。'
-                   if leads else '本次检索未获得能够支持本问题结论的证据。')
-        message += '这不代表该作用不存在，也不代表所有文献中都没有相关研究。'
+        if zh:
+            message = ('检索到与该化合物相关的文献线索，但现有摘录未通过本问题的证据筛选，不能据此给出结论。'
+                       if leads else '本次检索未获得能够支持本问题结论的证据。')
+            message += '这不代表该作用不存在，也不代表所有文献中都没有相关研究。'
+        else:
+            message = ('Related literature leads were retrieved, but the available excerpts did not pass '
+                       'the evidence screen for this question, so they cannot support a conclusion.'
+                       if leads else
+                       'This bounded retrieval found no evidence that can support a conclusion for this question.')
+            message += ' This does not establish that the effect is absent or that no relevant study exists.'
     return {'evidence_status': status, 'evidence_message': message, 'missing_intents': missing,
             'related_literature': leads, 'source_status': sources}

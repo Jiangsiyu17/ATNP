@@ -125,6 +125,9 @@ Rules:
 37. Put each claim in exactly one best-matching requested section. The compound-identity section is only for definition, class, form, precursor/prodrug, or identity distinctions; move effects, outcomes, and mechanisms to their corresponding sections. Do not repeat the same claim in multiple sections.
 38. The plant-source section describes botanical origins and plant parts, not pharmacological properties. A paper or evidence sentence may describe both source and effects; put each separate claim in its matching section rather than assigning every claim to all of that paper's intent groups.
 39. Write one independently verifiable factual assertion per bullet or sentence. Do not join a supported observation and a broader interpretation with commas, semicolons, "therefore", or similar wording. This rule also applies to introductions and summaries.
+40. A result for a combination regimen must remain attributed to that regimen. Do not restate it as efficacy of one parent compound alone, and do not transfer a derivative, analogue, salt, extract, carrier, or formulated preparation result to the free parent compound.
+41. Reviews, proposed applications, docking or computational predictions, disease-background discussion, and statements of research purpose are not clinical efficacy evidence. Preserve those evidence levels and never present them as established treatment outcomes.
+42. Preserve technical terms, disease stages, intervention names, and formulation qualifiers as supplied. Do not invent a translation, expansion, or normalized label when the retrieved evidence does not establish it; retain the original term when necessary.
 """
     )
 
